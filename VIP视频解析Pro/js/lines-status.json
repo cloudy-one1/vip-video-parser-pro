@@ -1,22 +1,12 @@
 {
-  "checkedAt": "2026-12-25T07:31:49+00:00",
+  "checkedAt": "2026-12-26T07:06:24+00:00",
   "tool": "line_checker/1.3",
   "lines": {
-    "8090g": {
-      "homepage": "https://www.8090g.cn/",
-      "status": "up",
-      "code": 200,
-      "ms": 237,
-      "title": "��ѵ��޹�����!��-�����ڲ�ѧϰ����ʹ�ã�������ȥ���⹫��ʹ�ã���ɵ�һ�����α�վ�Ų�����������������㣬���ǻ�ɾ����",
-      "finalUrl": "https://www.8090g.cn/",
-      "note": "",
-      "via": "http"
-    },
     "maccms": {
       "homepage": "https://free.maccms.xyz/",
       "status": "up",
       "code": 200,
-      "ms": 259,
+      "ms": 247,
       "title": "麒麟视频播放器",
       "finalUrl": "https://free.maccms.xyz/",
       "note": "",
@@ -26,19 +16,19 @@
       "homepage": "https://jiexi.789jiexi.com/",
       "status": "up",
       "code": 200,
-      "ms": 269,
+      "ms": 287,
       "title": "",
       "finalUrl": "https://jiexi.789jiexi.com/",
       "note": "",
       "via": "http"
     },
-    "aibox": {
-      "homepage": "https://aibox.eu.org/",
+    "8090g": {
+      "homepage": "https://www.8090g.cn/",
       "status": "up",
       "code": 200,
-      "ms": 349,
-      "title": "è»äº«è§å¬",
-      "finalUrl": "https://aibox.eu.org/",
+      "ms": 479,
+      "title": "��ѵ��޹�����!��-�����ڲ�ѧϰ����ʹ�ã�������ȥ���⹫��ʹ�ã���ɵ�һ�����α�վ�Ų�����������������㣬���ǻ�ɾ����",
+      "finalUrl": "https://www.8090g.cn/",
       "note": "",
       "via": "http"
     },
@@ -46,29 +36,29 @@
       "homepage": "https://okjx.cc/",
       "status": "down",
       "code": null,
-      "ms": 206,
+      "ms": 251,
       "title": "",
       "finalUrl": "https://okjx.cc/",
       "note": "连接失败(超时/DNS/拒连)",
+      "via": "http"
+    },
+    "lxyy": {
+      "homepage": "https://jx.lxyy.club/",
+      "status": "up",
+      "code": 200,
+      "ms": 505,
+      "title": "Lx解析播放器",
+      "finalUrl": "https://jx.lxyy.club/index.php?url=",
+      "note": "",
       "via": "http"
     },
     "fongmi": {
       "homepage": "https://json.fongmi.cc/",
       "status": "down",
       "code": null,
-      "ms": 219,
+      "ms": 296,
       "title": "",
       "finalUrl": "https://json.fongmi.cc/",
-      "note": "连接失败(超时/DNS/拒连)",
-      "via": "http"
-    },
-    "txnp": {
-      "homepage": "https://bfq.txnp.cn/",
-      "status": "down",
-      "code": null,
-      "ms": 617,
-      "title": "",
-      "finalUrl": "https://bfq.txnp.cn/",
       "note": "连接失败(超时/DNS/拒连)",
       "via": "http"
     },
@@ -76,7 +66,7 @@
       "homepage": "https://www.yemu.xyz/",
       "status": "up",
       "code": 200,
-      "ms": 691,
+      "ms": 725,
       "title": "十八码 - 苹果CMS模板插件与WEB播放器整合使用经验交流社区",
       "finalUrl": "https://www.yemu.xyz/",
       "note": "",
@@ -86,19 +76,29 @@
       "homepage": "https://im1907.top/",
       "status": "up",
       "code": 200,
-      "ms": 816,
+      "ms": 826,
       "title": "M1907 äºå éæ­æ¾å¨ - æ¼ç¤ºç",
       "finalUrl": "https://im1907.top/",
       "note": "",
       "via": "http"
     },
-    "lxyy": {
-      "homepage": "https://jx.lxyy.club/",
+    "aibox": {
+      "homepage": "https://aibox.eu.org/",
       "status": "up",
       "code": 200,
-      "ms": 821,
-      "title": "Lx解析播放器",
-      "finalUrl": "https://jx.lxyy.club/index.php?url=",
+      "ms": 937,
+      "title": "è»äº«è§å¬",
+      "finalUrl": "https://aibox.eu.org/",
+      "note": "",
+      "via": "http"
+    },
+    "txnp": {
+      "homepage": "https://bfq.txnp.cn/",
+      "status": "up",
+      "code": 200,
+      "ms": 1899,
+      "title": "弹幕播放器",
+      "finalUrl": "https://art.txnp.cn/",
       "note": "",
       "via": "http"
     }
