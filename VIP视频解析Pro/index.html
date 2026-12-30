@@ -88,28 +88,20 @@
               体检
             </button>
             <button id="manageBtn" class="btn ghost small" type="button">管理线路</button>
+            <button id="subscriptionsBtn">线路订阅</button>
             <p class="hint">圆点显示入口状态。手动选择优先于推荐，仅对下一次解析生效。</p>
           </div>
           <!-- 线路管理面板 -->
           <div id="linePanel" class="line-panel" hidden>
             <div class="line-panel-head">
               <h2>线路管理</h2>
-              <button id="resetLinesBtn" class="btn ghost small" type="button">恢复默认线路</button>
+              <select id="groupFilter" aria-label="按来源或分组筛选"></select>
+              <button id="addLocalBtn" class="primary">添加线路</button>
+              <button id="resetLinesBtn" class="btn ghost small" type="button">恢复内置线路</button>
             </div>
             <ul id="lineEditorList" class="line-editor-list"></ul>
-            <form id="addLineForm" class="add-line-form" autocomplete="off">
-              <input type="text" id="newLineName" placeholder="线路名称，如：我的线路" required />
-              <input
-                type="text"
-                id="newLinePrefix"
-                placeholder="接口地址，如 https://xxx.com/?url=（可用 {url} 占位）"
-                required
-              />
-              <button type="submit" class="btn primary small">添加</button>
-            </form>
             <p class="line-panel-tip">
-              说明：接口地址里的 <code>{url}</code> 表示视频链接的位置，不写则自动拼在末尾。默认线路来自原版
-              v1.0.2 及常见公开解析站，仅作示例。
+              置顶会调整显示与快捷键顺序。停用后不再参与推荐、手动选择或本机体检。
             </p>
           </div>
         </section>
@@ -204,7 +196,7 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.1</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.2</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="row">
@@ -249,12 +241,97 @@
         <button id="resetReports">清除本机线路记录</button>
       </details>
     </dialog>
+    <dialog id="sources" aria-labelledby="sourceTitle">
+      <div class="row">
+        <h2 id="sourceTitle">线路订阅</h2>
+        <button data-close>关闭</button>
+      </div>
+      <div id="sourceMain">
+        <div class="source-banner">
+          <div>
+            <strong id="sourceCount"></strong>
+            <div class="hint">订阅仅在手动检查时更新</div>
+          </div>
+          <button id="editDirectory">管理线路 →</button>
+        </div>
+        <form id="addSource" autocomplete="off">
+          <label
+            >订阅名称<input id="sourceName" required maxlength="40" placeholder="例如，家庭影音"
+          /></label>
+          <label
+            >订阅地址<input
+              id="sourceUrl"
+              type="url"
+              required
+              maxlength="2048"
+              placeholder="https://example.org/lines.json"
+          /></label>
+          <button id="fetchSource" type="submit" class="primary">预览订阅</button>
+        </form>
+        <p class="hint">
+          只添加可信的 HTTPS 清单。启用的线路可能收到播放链接，检查更新时不会发送观看记录。
+        </p>
+        <div id="sourceList"></div>
+        <div class="row file-tools">
+          <strong>本地 JSON</strong>
+          <div class="row">
+            <button id="importLines">导入预览</button><button id="exportLines">导出线路</button>
+            <input type="file" id="lineFile" accept=".json,application/json" hidden />
+          </div>
+        </div>
+        <p class="hint">
+          导出仅包含本机线路与偏好，不含订阅地址和片库。接口地址可能包含私人参数，请妥善保存。
+        </p>
+        <details>
+          <summary>查看清单格式</summary>
+          <pre>
+{"version":1,"lines":[
+  {"id":"demo","name":"示例线路",
+   "prefix":"https://example.org/play?url={url}",
+   "group":"示例"}
+]}</pre
+          >
+          <div class="hint">示例地址仅演示格式。订阅中每条线路须有稳定且唯一的 id，文件最大 256 KB。</div>
+        </details>
+      </div>
+      <div id="sourcePreview" hidden>
+        <h3 id="planTitle"></h3>
+        <div id="planSummary"></div>
+        <ul id="planList"></ul>
+        <p class="hint" id="planNote"></p>
+        <div class="actions">
+          <button id="discardPlan">取消</button><button id="applyPlan" class="primary">确认应用</button>
+        </div>
+      </div>
+      <div id="sourceStatus" role="status"></div>
+    </dialog>
+    <dialog id="lineEdit" aria-labelledby="editTitle">
+      <form id="addLineForm" autocomplete="off">
+        <div class="row">
+          <h2 id="editTitle">添加线路</h2>
+          <button data-close type="button">取消</button>
+        </div>
+        <label>线路名称<input id="newLineName" maxlength="60" required /></label>
+        <label
+          >接口地址<input
+            id="newLinePrefix"
+            maxlength="2048"
+            required
+            placeholder="https://example.org/play?url={url}"
+        /></label>
+        <label>分组<input id="newLineGroup" maxlength="30" placeholder="选填" /></label>
+        <p class="hint" id="editHint"></p>
+        <div role="alert" id="editError"></div>
+        <button type="submit" class="primary">保存线路</button>
+      </form>
+    </dialog>
     <dialog id="settings">
       <div class="row">
         <h2>设置与数据</h2>
         <button data-close>关闭</button>
       </div>
       <p>搜索会将片名发送到第三方片库，也可能经过公共代理。观看记录、收藏、追剧和偏好保存在此浏览器。</p>
+      <button id="settingsSources">线路订阅与导入 <span>→</span></button>
       <label><input id="remember" type="checkbox" /> 保存观看历史和播放进度</label>
       <label><input id="gateway" type="checkbox" /> 使用本机线路网关（127.0.0.1:8787）</label>
       <div class="actions">
@@ -297,6 +374,8 @@
     <script src="js/config.js"></script>
     <script src="js/lib/core.js"></script>
     <script src="js/lib/routes.js"></script>
+    <script src="js/lib/directory.js"></script>
+    <script src="js/subscriptions.js"></script>
     <script src="js/lines-status.js"></script>
     <script src="js/lib/library.js"></script>
     <script src="js/lib/catalog.js"></script>

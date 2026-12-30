@@ -260,3 +260,89 @@ test('首条确认占比包含未确认请求，耗时与换线次数只算已�
   assert.deepStrictEqual(result, { total: 3, first: 1, confirmed: 2, elapsed: 3000, switches: 1 });
   assert.strictEqual(routes.metrics([]).elapsed, null);
 });
+
+const directory = require('../VIP视频解析Pro/js/lib/directory.js');
+const origin = 'https://screen.test';
+const feed = { id: 'source1', name: '样本', url: 'https://list.test/a?token=private' };
+const initial = { lines: [{ id: 'builtin', name: '本机', prefix: 'https://local.test/?url=' }], feeds: [] };
+const remote = { id: 'builtin', name: '外部', prefix: 'https://film.test/?url={url}' };
+const parseFeed = (rows) => directory.parse(JSON.stringify({ version: 1, lines: rows }), origin, true);
+const planFeed = (state, rows, source = feed) =>
+  directory.plan(state, parseFeed(rows), source, () => 'my-id', 42);
+
+test('订阅格式校验拒绝非法地址、占位符、重复键、空文件和超限清单', () => {
+  for (const prefix of [
+    origin + '/?url=',
+    'https://{url}.test/',
+    'http://sample.test/',
+    'javascript:alert(1)',
+    'https://user:pass@sample.test/',
+    'https://a.test/{url}/{url}',
+  ]) {
+    assert.throws(() => parseFeed([{ ...remote, prefix }]));
+  }
+  assert.throws(() => parseFeed([]));
+  assert.throws(() => parseFeed([{ ...remote, id: null }]));
+  assert.throws(() => parseFeed([remote, { ...remote, prefix: 'https://other.test/' }]));
+  assert.throws(() => parseFeed([remote, { ...remote, id: 'second', prefix: 'https://film.test/?url=' }]));
+  assert.throws(() => directory.parse('a'.repeat(directory.MAX_BYTES + 1), origin, true));
+  assert.throws(() => directory.address('http://example.org/list', origin, true));
+});
+
+test('订阅预览不会修改本机列表，远端 ID 与偏好不能覆盖本地', () => {
+  const draft = planFeed(initial, [{ ...remote, disabled: true, pinned: true }]);
+  assert.strictEqual(initial.lines.length, 1);
+  assert.deepStrictEqual(
+    draft.changes.map((c) => c.kind),
+    ['add']
+  );
+  assert.strictEqual(draft.state.lines[1].id, 'my-id');
+  assert.strictEqual(draft.state.lines[1].disabled, false);
+  assert.strictEqual(draft.state.lines[1].pinned, false);
+  assert.strictEqual(draft.state.lines[0].name, '本机');
+});
+
+test('更新保留本机的置顶、停用和编辑，并按来源隔离', () => {
+  const state = planFeed(initial, [remote]).state;
+  Object.assign(state.lines[1], { disabled: true, pinned: true });
+  const changed = planFeed(state, [{ ...remote, name: '改名' }]).state;
+  assert.strictEqual(changed.lines[1].name, '改名');
+  assert.deepStrictEqual(directory.enabled(changed), initial.lines);
+  assert.ok(changed.lines[1].pinned);
+  changed.lines[1].local = true;
+  assert.strictEqual(planFeed(changed, [remote]).changes[0].kind, 'keep');
+  assert.strictEqual(planFeed(changed, [remote], { ...feed, id: 'source2' }).changes[0].kind, 'duplicate');
+  assert.strictEqual(directory.unsubscribe(changed, feed.id, false).lines[1].name, '改名');
+});
+
+test('手动删除的线路不会被下一轮订阅恢复', () => {
+  const state = planFeed(initial, [remote]).state;
+  const deleted = directory.remove(state, state.lines[1]);
+  const update = planFeed(deleted, [remote], deleted.feeds[0]);
+  assert.strictEqual(update.changes[0].kind, 'ignored');
+  assert.deepStrictEqual(update.state.lines, initial.lines);
+});
+
+test('退订可保留为本地或移除，不能移除最后一条启用线路', () => {
+  const state = planFeed(initial, [remote]).state;
+  const kept = directory.unsubscribe(state, feed.id, true);
+  assert.ok(!kept.lines[1].source);
+  assert.strictEqual(kept.feeds.length, 0);
+  assert.deepStrictEqual(directory.unsubscribe(state, feed.id, false), initial);
+  assert.throws(() => directory.remove(initial, initial.lines[0]));
+  assert.throws(() => directory.validate({ lines: [{ ...remote, disabled: true }], feeds: [] }));
+});
+
+test('导出的 JSON 保留分组与偏好，排除订阅信息，合并时跳过重复接口', () => {
+  const state = planFeed(initial, [remote]).state;
+  Object.assign(state.lines[1], { pinned: true, group: '家庭' });
+  const exported = JSON.stringify(directory.snapshot(state));
+  assert.ok(!exported.includes('private'));
+  const items = directory.parse(exported, origin, false);
+  const merged = directory.plan(initial, items, null, () => 'copy', 123);
+  assert.deepStrictEqual(
+    merged.changes.map((c) => c.kind),
+    ['duplicate', 'add']
+  );
+  assert.strictEqual(directory.enabled(merged.state)[0].group, '家庭');
+});

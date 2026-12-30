@@ -105,6 +105,29 @@
     }
   });
   if (famPatched) LS.set(KEYS.lines, lines);
+  const directoryApi = window.LineDirectory,
+    directoryKey = 'vvpro.directory.v1';
+  // Preserve 2.1 as a fallback. Only an explicit edit creates the new atomic snapshot.
+  let storedDirectory = null,
+    directory = { lines, feeds: [] };
+  try {
+    storedDirectory = localStorage.getItem(directoryKey);
+    if (storedDirectory) {
+      const saved = JSON.parse(storedDirectory);
+      if (
+        !Array.isArray(saved.feeds) ||
+        !saved.lines.every(
+          (l) => l && typeof l.id === 'string' && typeof l.name === 'string' && typeof l.prefix === 'string'
+        )
+      )
+        throw Error();
+      directory = directoryApi.validate(saved);
+    }
+  } catch {
+    toast('本机线路配置不可用，已载入旧版线路', 'error');
+  }
+  let applied = directory;
+  lines = directoryApi.enabled(directory);
   let activeLineId = LS.get(KEYS.active, null);
   if (!lines.some((l) => l.id === activeLineId)) activeLineId = lines[0].id;
 
@@ -112,10 +135,55 @@
   let failMemo = LS.get(KEYS.failMemo, {}); // 线路近期失败记录：id -> 时间戳
   if (!failMemo || typeof failMemo !== 'object') failMemo = {};
 
-  const saveLines = () => {
-    LS.set(KEYS.lines, lines);
-    LS.set(KEYS.active, activeLineId);
-  };
+  const saveLines = () => LS.set(KEYS.active, activeLineId);
+  function syncDirectory() {
+    const next = directoryApi.enabled(directory);
+    const stale = new Set(
+      applied.lines
+        .filter((old) => !directory.lines.some((x) => x.id === old.id && x.prefix === old.prefix))
+        .map((x) => x.id)
+    );
+    if (stale.size) {
+      for (const id of stale) {
+        delete lineStatus[id];
+        delete lineStats[id];
+        delete failMemo[id];
+      }
+      log.events = log.events.filter((e) => !stale.has(e.id));
+      saveLog();
+      LS.set(KEYS.failMemo, failMemo);
+      LS.set(KEYS.lineStats, lineStats);
+    }
+    lines = next;
+    applied = directory;
+    if (!lines.some((x) => x.id === activeLineId)) {
+      activeLineId = lines[0].id;
+      explicitLine = false;
+    }
+    // Reconfirm disclosure before sending any link to a changed set of providers.
+    accepted = false;
+    saveLines();
+    applySnapshot(window.LINES_STATUS);
+    renderLines();
+    renderLineEditor();
+  }
+  function commitDirectory(next) {
+    directoryApi.validate(next);
+    const encoded = JSON.stringify(next);
+    try {
+      if (localStorage.getItem(directoryKey) !== storedDirectory) throw Error('stale');
+      localStorage.setItem(directoryKey, encoded);
+    } catch (e) {
+      throw Error(
+        e.message === 'stale'
+          ? '其他标签页已更改线路，请刷新后再试'
+          : '无法保存，检查浏览器存储权限和剩余空间'
+      );
+    }
+    storedDirectory = encoded;
+    directory = next;
+    if (!session?.run) syncDirectory();
+  }
 
   /* ---------- 线路状态（体检） ----------
    * 数据来源两路：
@@ -136,10 +204,8 @@
   const statusOf = (id) => lineStatus[id] || { status: 'unknown' };
 
   function applyStatus(id, rec) {
-    lineStatus[id] = Object.assign({}, lineStatus[id], rec);
-    renderLines();
-    renderLineEditor();
-    renderStatusSummary();
+    if (!lines.some((x) => x.id === id)) return;
+    lineStatus[id] = rec;
   }
 
   function applySnapshot(snapshot) {
@@ -177,11 +243,9 @@
     let pending = lines.length;
 
     const settle = () => {
-      renderLines();
-      renderStatusSummary();
       if (--pending > 0) return;
       checking = false;
-      if ($('#health').open) renderHealth();
+      renderLines();
       btn.textContent = '⚡ 体检';
       btn.disabled = false;
       const up = lines.filter((l) => statusOf(l.id).status === 'up').length;
@@ -190,6 +254,9 @@
 
     lines.forEach((line) => {
       const home = originOf(line.prefix);
+      const record = (rec) => {
+        if (lines.some((x) => x.id === line.id && x.prefix === line.prefix)) applyStatus(line.id, rec);
+      };
       if (!home) {
         applyStatus(line.id, { status: 'down', note: '接口地址无效', source: 'browser' });
         settle();
@@ -208,14 +275,14 @@
         signal: ctrl.signal,
       })
         .then(() =>
-          applyStatus(line.id, {
+          record({
             status: 'up',
             ms: Math.round(performance.now() - t0),
             source: 'browser',
             note: '浏览器快速探测可达',
           })
         )
-        .catch(() => applyStatus(line.id, { status: 'down', source: 'browser', note: '浏览器探测不可达' }))
+        .catch(() => record({ status: 'down', source: 'browser', note: '浏览器探测不可达' }))
         .finally(() => {
           clearTimeout(timer);
           settle();
@@ -357,7 +424,7 @@
       dot.className = 'st-dot ' + meta.cls;
       dot.title = meta.label;
 
-      btn.append(dot, document.createTextNode(line.name));
+      btn.append(dot, document.createTextNode((line.pinned ? '★ ' : '') + line.name));
       const bits = [
         line.prefix + '{视频地址}',
         '状态：' + meta.label + (st.note ? '（' + st.note + '）' : ''),
@@ -467,7 +534,7 @@
   function pruneLineStats() {
     let dirty = false;
     Object.keys(lineStats).forEach((id) => {
-      if (!lines.some((l) => l.id === id)) {
+      if (!directory.lines.some((l) => l.id === id)) {
         delete lineStats[id];
         dirty = true;
       }
@@ -786,107 +853,7 @@
 
   /* ---------- 线路管理 ---------- */
   function renderLineEditor() {
-    const ul = $('#lineEditorList');
-    ul.innerHTML = '';
-    lines.forEach((line, i) => {
-      const li = document.createElement('li');
-      li.className = 'line-editor-item';
-
-      const st = statusOf(line.id);
-      const meta = STATUS_META[st.status] || STATUS_META.unknown;
-      const dot = document.createElement('span');
-      dot.className = 'st-dot ' + meta.cls;
-      dot.title = meta.label + (st.note ? '（' + st.note + '）' : '');
-
-      const nameI = document.createElement('input');
-      nameI.type = 'text';
-      nameI.value = line.name;
-      nameI.placeholder = '线路名称';
-      nameI.title = '线路名称';
-
-      const prefixI = document.createElement('input');
-      prefixI.type = 'text';
-      prefixI.value = line.prefix;
-      prefixI.placeholder = 'https://接口地址/?url= 或含 {url} 占位符';
-      prefixI.title = '接口地址';
-
-      const commit = () => {
-        const name = nameI.value.trim();
-        const prefix = prefixI.value.trim();
-        if (name) line.name = name;
-        if (prefix && !/^https?:\/\//i.test(prefix)) {
-          toast('接口地址需以 http(s):// 开头', 'error');
-          prefixI.value = line.prefix;
-        } else if (prefix && (!lib.valid(prefix) || prefixPointsAtSelf(prefix))) {
-          // 指向本站自身的接口地址会让同源文档进 allow-same-origin 沙箱,构成逃逸路径
-          toast('请填写有效的外部 HTTP(S) 地址', 'error');
-          prefixI.value = line.prefix;
-        } else if (prefix && lines.some((l) => l !== line && l.prefix === prefix)) {
-          toast('该接口已存在', 'error');
-          prefixI.value = line.prefix;
-        } else if (prefix) {
-          if (prefix !== line.prefix) {
-            delete lineStatus[line.id];
-            delete lineStats[line.id];
-            clearFail(line.id);
-            log.events = log.events.filter((e) => e.id !== line.id);
-            saveLog();
-            LS.set(KEYS.lineStats, lineStats);
-          }
-          line.prefix = prefix;
-        }
-        saveLines();
-        renderLines();
-      };
-      nameI.addEventListener('change', commit);
-      prefixI.addEventListener('change', commit);
-
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'btn ghost small';
-      del.textContent = '删除';
-      del.addEventListener('click', () => {
-        if (lines.length <= 1) {
-          toast('至少需要保留一条线路', 'error');
-          return;
-        }
-        lines = lines.filter((l) => l.id !== line.id);
-        if (!lines.some((l) => l.id === activeLineId)) activeLineId = lines[0].id;
-        saveLines();
-        renderLines();
-        renderLineEditor();
-        toast('线路已删除');
-      });
-
-      // 排序：↑↓ 调整顺序，决定 Alt+1~9 与智能换线的优先级
-      const move = (dir) => {
-        const j = i + dir;
-        if (j < 0 || j >= lines.length) return;
-        const tmp = lines[i];
-        lines[i] = lines[j];
-        lines[j] = tmp;
-        saveLines();
-        renderLines();
-        renderLineEditor();
-      };
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'btn ghost small';
-      upBtn.textContent = '↑';
-      upBtn.title = '上移（排得越靠前，换线优先级越高）';
-      upBtn.disabled = i === 0;
-      upBtn.addEventListener('click', () => move(-1));
-      const downBtn = document.createElement('button');
-      downBtn.type = 'button';
-      downBtn.className = 'btn ghost small';
-      downBtn.textContent = '↓';
-      downBtn.title = '下移';
-      downBtn.disabled = i === lines.length - 1;
-      downBtn.addEventListener('click', () => move(1));
-
-      li.append(dot, nameI, prefixI, upBtn, downBtn, del);
-      ul.appendChild(li);
-    });
+    if (!$('#linePanel').hidden) refreshEditor();
   }
   let parseModeOn = LS.get(KEYS.parseMode, false);
   function renderParseMode() {
@@ -903,18 +870,6 @@
     if (parseModeOn) renderLines();
   }
 
-  $('#resetLinesBtn').addEventListener('click', () => {
-    lines = window.DEFAULT_LINES.map((l) => Object.assign({}, l));
-    activeLineId = lines[0].id;
-    explicitLine = false;
-    lineStatus = {};
-    applySnapshot(window.LINES_STATUS);
-    saveLines();
-    renderLines();
-    renderLineEditor();
-    toast('已恢复默认线路');
-  });
-
   // 接口地址是否指向本站自身(相对地址同样视作指向本站)——用于堵同源沙箱逃逸
   function prefixPointsAtSelf(prefix) {
     try {
@@ -923,29 +878,6 @@
       return false;
     }
   }
-
-  $('#addLineForm').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const name = $('#newLineName').value.trim();
-    const prefix = $('#newLinePrefix').value.trim();
-    if (!name || !prefix) return;
-    if (lines.some((l) => l.prefix === prefix)) return toast('该接口已存在', 'error');
-    if (!/^https?:\/\//i.test(prefix)) {
-      toast('接口地址需以 http(s):// 开头', 'error');
-      return;
-    }
-    if (!lib.valid(prefix) || prefixPointsAtSelf(prefix)) {
-      toast('请填写有效的外部 HTTP(S) 地址', 'error');
-      return;
-    }
-    lines.push({ id: 'custom-' + Date.now(), name: name, prefix: prefix });
-    saveLines();
-    renderLines();
-    renderLineEditor();
-    $('#newLineName').value = '';
-    $('#newLinePrefix').value = '';
-    toast('线路「' + name + '」已添加');
-  });
 
   const lib = window.VideoLibrary;
   const catalog = window.Catalog;
@@ -976,6 +908,22 @@
     btn.onclick = fn;
     return btn;
   }
+  const refreshEditor = window.mountSubscriptions({
+    $,
+    el,
+    button,
+    toast,
+    getState: () => directory,
+    commit: commitDirectory,
+    playing: () => !!session?.run,
+    manage: () => {
+      browse('home');
+      setParseMode(true);
+      $('#linePanel').hidden = false;
+      renderLineEditor();
+      $('#linePanel').scrollIntoView({ block: 'start' });
+    },
+  });
   const titleOf = (x) => x.title || new URL(x.url).hostname;
   function poster(x) {
     const art = el('div', null, 'poster');
@@ -1257,6 +1205,7 @@
     $('#playerSection').hidden = true;
     $('#home').hidden = view !== 'home';
     document.body.classList.remove('watching');
+    if (applied !== directory) syncDirectory();
     renderLines();
     renderHistory();
   }

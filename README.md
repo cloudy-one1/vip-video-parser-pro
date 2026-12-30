@@ -2,7 +2,7 @@
 
 <img src="VIP视频解析Pro/assets/icon.svg" width="68" alt="">
 
-# VIP 视频解析 Pro 2.1
+# VIP 视频解析 Pro 2.2
 
 **粘贴播放页智能选线，输入片名找剧集，打开视频直链接着看。**
 
@@ -24,6 +24,46 @@
 | 片名 | 点「搜索」，选中结果和集数 | 多个来源并行返回，先到先显示，支持追剧和重试 |
 | MP4、WebM、M3U8 等直链 | 点「播放」 | 内置播放器支持进度恢复、倍速、字幕和画中画 |
 | 本机视频 | 点「本地视频」选择文件 | 直接在设备上播放，不上传文件，不写入片库 |
+
+## 线路订阅
+
+在「设置与数据 → 线路订阅与导入」或首页「解析线路 → 线路订阅」中添加受信任的 HTTPS 清单。维护者只需更新 JSON 文件，用户点击「检查更新」即可预览差异。确认后才会写入本机。播放期间保存的变更在退出当前播放后生效。
+
+![订阅变更预览，使用测试清单演示](docs/subscriptions.png)
+
+| 场景 | 处理方式 |
+| --- | --- |
+| 订阅改名、换地址或撤下线路 | 按来源和固定 ID 匹配，列出本机与清单的差异 |
+| 你在本机改过名称、地址或分组 | 保留本机版本。手动删除的线路在该次订阅中持续忽略 |
+| 仅置顶、停用某条线路 | 后续更新保留偏好。停用后不参与推荐、换线和本机体检 |
+| 清单中出现已有接口 | 保留已有线路，跳过重复地址 |
+| 退订 | 默认转成本地线路，也可同时移除未修改的线路 |
+| 迁移设备 | 导出线路 JSON，在另一台设备导入并确认合并。已有地址的偏好沿用目标设备的设置 |
+
+<details>
+<summary><strong>维护自己的线路清单</strong></summary>
+
+将下列示例中的地址换成你有权使用的服务，保存为 UTF-8 JSON。示例域名仅展示格式，无法播放。
+
+~~~json
+{
+  "version": 1,
+  "lines": [
+    {
+      "id": "living-room",
+      "name": "客厅线路",
+      "prefix": "https://example.org/play?url={url}",
+      "group": "家庭"
+    }
+  ]
+}
+~~~
+
+- 订阅条目需要唯一、稳定的 <code>id</code>，可使用英文字母、数字、下划线、点和短横线。<code>group</code> 可省略。<code>{url}</code> 代表编码后的播放页地址，省略时会追加到接口末尾。
+- 使用不重定向的 HTTPS 直链，跨域时服务端需允许本站读取清单。请求不附带 Cookie 或观看历史。清单只在主动预览或检查时获取，不经第三方代理。
+- 最多 20 个订阅、200 条本机线路，清单最大 256 KB。订阅地址保存在当前浏览器，导出的文件不包含订阅地址、播放历史或反馈，但接口本身可能含有私人参数。
+
+</details>
 
 ## 智能选线与线路健康
 
@@ -81,6 +121,7 @@ python -m pip install playwright
 python -m playwright install chromium
 python tests/browser_smoke.py
 python tests/routes_smoke.py
+python tests/subscriptions_smoke.py
 ```
 
 - 在 `VIP视频解析Pro` 目录下执行 `python tools/line_checker.py --no-browser` 可使用 requests 做 HTTP 体检。快照与徽标由 [线路体检工作流](.github/workflows/line-check.yml) 定期更新，[看门狗](.github/workflows/watchdog.yml) 检查快照是否过期。
