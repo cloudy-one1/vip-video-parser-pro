@@ -18,15 +18,18 @@
   python tools/gateway.py --no-browser     # 体检只走 HTTP 层,不启用无头浏览器复核
   python tools/gateway.py --interval 60    # 体检间隔(秒)
   python tools/gateway.py --allow https://example.com   # 额外放行的 Origin
+  python tools/gateway.py --allow-null    # 仅信任的 file:// 页面需要显式开启
 
 说明:
   - 网关体检的是 config.js 里的默认线路;页面里后来添加的自定义线路只存在
     于浏览器 localStorage,前端自己的快速体检仍然覆盖它们。
   - 安全边界:默认只监听 127.0.0.1;/api/* 校验 Origin 白名单
-    (file:// 的 null、localhost、本站 Pages),其余来源直接 403。
+    (localhost、本站 Pages),Origin: null 默认拒绝。--allow-null 仅用于可信
+    file:// 页面;null 无法验证真实来源,沙箱或跨站页面也可能使用,开启有 CSRF 风险。
 """
 
 import argparse
+import copy
 import json
 import sys
 import threading
@@ -46,20 +49,70 @@ import line_checker  # noqa: E402  (同目录,复用探测/归类)
 
 CONFIG_JS = ROOT / "js" / "config.js"
 
-GATEWAY_VERSION = "gateway/1.0"
+GATEWAY_VERSION = "gateway/1.1"
 PAGES_ORIGIN = "https://cloudy-one1.github.io"
+CLIENT_HEADER = "X-VVPRO-Client"
+CLIENT_HEADER_VALUE = "vvpro-web"
+MAX_BODY_BYTES = 65536
+MAX_BODY_DRAIN_BYTES = 1024 * 1024  # 超限时最多读掉这么多字节，避免关闭时把 413 响应一起 reset
+PROBE_CONCURRENCY = 4       # 同时处理的预检请求数与实际出站探测数上限
 BEST_CACHE_TTL = 90          # /api/best 结果缓存(秒):同一条视频短时间内不重复探测
 REPORT_TTL = 30 * 60         # 前端回报的失败记忆有效期(秒),与前端 failMemo 同口径
 
 # ---------- 共享状态(被体检线程与 HTTP 线程读写,一律走 LOCK) ----------
 LOCK = threading.Lock()
 STATE = {"lines": {}, "checkedAt": None}     # lines: id -> {status, ms, note, via, code, title}
-BEST_CACHE = {}                              # 视频url -> {"ts":..., "result": {...}}
-REPORTS = {}                                 # lineId -> {"ok":n,"fail":n,"lastFailAt":ts}
+BEST_CACHE = {}                              # (视频地址, 排除列表) -> {"ts":..., "result": {...}}
+REPORTS = {}                                 # lineId -> {ok,fail,lastAt,lastFailAt,platforms}
+
+# 预检入口与真实出站探测分别限流:/api/best 内部并发不会放大全局出站并发。
+PROBE_REQUEST_SLOTS = threading.BoundedSemaphore(PROBE_CONCURRENCY)
+PROBE_SLOTS = threading.BoundedSemaphore(PROBE_CONCURRENCY)
+PROBE_STATE_LOCK = threading.Lock()
+PROBE_ACTIVE = 0
 
 
 def log(msg):
     print("[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def _prune_reports_locked(now):
+    """调用方必须持有 LOCK;lastAt 决定所有回报(含成功记录)的生命周期。"""
+    expired = [line_id for line_id, rec in REPORTS.items()
+               if now - (rec.get("lastAt") or 0) > REPORT_TTL]
+    for line_id in expired:
+        REPORTS.pop(line_id, None)
+
+
+def _try_begin_probe_request():
+    return PROBE_REQUEST_SLOTS.acquire(blocking=False)
+
+
+def _end_probe_request():
+    PROBE_REQUEST_SLOTS.release()
+
+
+def _acquire_probe(blocking):
+    global PROBE_ACTIVE
+    if not PROBE_SLOTS.acquire(blocking=blocking):
+        return False
+    with PROBE_STATE_LOCK:
+        PROBE_ACTIVE += 1
+    return True
+
+
+def _release_probe():
+    global PROBE_ACTIVE
+    with PROBE_STATE_LOCK:
+        PROBE_ACTIVE -= 1
+    PROBE_SLOTS.release()
+
+
+def _probe_meta(busy=False):
+    with PROBE_STATE_LOCK:
+        active = PROBE_ACTIVE
+    return {"busy": busy, "limited": busy,
+            "concurrency": {"limit": PROBE_CONCURRENCY, "active": active}}
 
 
 # ---------- 探测 ----------
@@ -92,21 +145,18 @@ def probe_parse(line, video_url, timeout):
     rec = {"id": line["id"], "name": line["name"], "prefix": line["prefix"],
            "parseUrl": target, "status": "down", "ms": None, "note": ""}
     t0 = time.perf_counter()
-    code, title, text = 0, "", ""
     try:
-        from scrapling.fetchers import Fetcher
-        resp = Fetcher.get(target, timeout=timeout, stealthy_headers=True,
-                           follow_redirects=True, retries=1)
-        code = int(resp.status)
-        title = (resp.css("title::text").get() or "").strip()
-        text = line_checker.page_text(resp)
-    except Exception as exc:
-        rec["note"] = ("%s: %s" % (type(exc).__name__, exc))[:120]
+        # Reuse the lightweight HTTP client. Missing dependencies and internal errors
+        # are not evidence against the selected provider.
+        import requests
+        try:
+            code, title, text, _ = line_checker._requests_home(target, timeout)
+            rec["status"], rec["note"] = classify_play(code, title, text)
+        except (requests.Timeout, requests.ConnectionError):
+            rec["status"], rec["note"] = classify_play(0, "", "")
+    except Exception:
+        rec["status"], rec["note"] = "unknown", "本机预检不可用"
     rec["ms"] = round((time.perf_counter() - t0) * 1000)
-    status, note = classify_play(code, title, text)
-    rec["status"] = status
-    if note:
-        rec["note"] = note
     return rec
 
 
@@ -128,9 +178,11 @@ def sweep(args):
                 if rb["via"] == "browser":
                     results[l["id"]] = rb
                     rechecked += 1
+    prefixes = {line["id"]: line["prefix"] for line in lines}
     slim = {}
     for k, r in results.items():
         slim[k] = {kk: r[kk] for kk in ("status", "ms", "note", "via", "code") if r.get(kk) is not None}
+        slim[k]["prefix"] = prefixes[k]
     checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
     with LOCK:
         STATE["lines"] = slim
@@ -154,12 +206,12 @@ def sweep_loop(args):
 
 
 # ---------- HTTP ----------
-def origin_allowed(origin, extra):
+def origin_allowed(origin, extra, allow_null=False):
     if not origin:
         return True                      # 同源请求/curl 无 Origin
-    if origin == "null":
-        return True                      # file:// 打开的页面
-    low = origin.lower()
+    low = origin.strip().lower()
+    if low == "null":
+        return bool(allow_null)          # file:// 的 null 默认不可信
     # 按 hostname 判断本机来源;不用 startswith 前缀匹配,防 http://localhost.evil.com 这类绕过
     try:
         p = urlparse(low)
@@ -168,46 +220,84 @@ def origin_allowed(origin, extra):
         return False
     if p.scheme in ("http", "https") and host in ("localhost", "127.0.0.1", "::1"):
         return True
-    if low == PAGES_ORIGIN or low.startswith(PAGES_ORIGIN + "/"):
+    if low.rstrip("/") == PAGES_ORIGIN:
         return True
-    return low in extra
+    return low.rstrip("/") in extra
+
+
+class RequestBodyTooLarge(Exception):
+    pass
+
+
+class InvalidBodyLength(Exception):
+    pass
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = GATEWAY_VERSION
     protocol_version = "HTTP/1.1"
     allow_extra = frozenset()            # main() 里注入
+    allow_null = False                   # main() 里注入
 
     # -- 基础工具 --
+    def _safe_request_path(self):
+        try:
+            return urlparse(getattr(self, "path", "") or "").path or "/"
+        except Exception:
+            return "/"
+
+    def log_request(self, code="-", size="-"):
+        self._logged_status = code
+        log("%s %s %s" % (getattr(self, "command", "-"),
+                          self._safe_request_path(), code))
+
     def log_message(self, fmt, *args):
-        log("%s %s" % (self.address_string(), fmt % args))
+        # 不格式化 BaseHTTPRequestHandler 的原始 requestline/错误文本,避免 query 里的视频 URL 落日志。
+        log("%s %s %s" % (getattr(self, "command", "-"),
+                          self._safe_request_path(), getattr(self, "_logged_status", "-")))
 
     def _cors(self):
         origin = self.headers.get("Origin")
-        if origin_allowed(origin, self.allow_extra):
+        if origin_allowed(origin, self.allow_extra, self.allow_null):
             self.send_header("Access-Control-Allow-Origin", origin or "*")
             self.send_header("Vary", "Origin")
 
-    def _send_json(self, obj, status=200):
+    def _send_json(self, obj, status=200, headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self._cors()
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _reject_origin(self):
+    def _send_probe_json(self, obj, status=200, headers=None):
+        payload = dict(obj)
+        payload.update(_probe_meta(busy=status == 429))
+        self._send_json(payload, status, headers)
+
+    def _reject_origin(self, probe=False):
         origin = self.headers.get("Origin")
-        if not origin_allowed(origin, self.allow_extra):
-            self._send_json({"ok": False, "error": "Origin 不在白名单"}, 403)
+        if not origin_allowed(origin, self.allow_extra, self.allow_null):
+            send = self._send_probe_json if probe else self._send_json
+            send({"ok": False, "error": "Origin 不在白名单"}, 403)
+            return True
+        return False
+
+    def _require_client(self, probe=False):
+        if self.headers.get(CLIENT_HEADER) != CLIENT_HEADER_VALUE:
+            send = self._send_probe_json if probe else self._send_json
+            send({"ok": False, "error": "缺少或无效的 %s 请求头" % CLIENT_HEADER}, 403)
             return True
         return False
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, " + CLIENT_HEADER)
         self.send_header("Access-Control-Max-Age", "86400")
         self._cors()
         self.end_headers()
@@ -216,8 +306,24 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            n = 0
-        raw = self.rfile.read(n) if 0 < n <= 65536 else b""
+            self.close_connection = True
+            raise InvalidBodyLength()
+        if n < 0:
+            self.close_connection = True
+            raise InvalidBodyLength()
+        if n > MAX_BODY_BYTES:
+            # 小幅度超限时先读掉请求体，避免客户端仍在写入导致 TCP reset 把 413 响应一起吞掉；
+            # 特别大的请求直接关闭，限制内存与阻塞时间。
+            if n <= MAX_BODY_DRAIN_BYTES:
+                remaining = n
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 16384))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            self.close_connection = True
+            raise RequestBodyTooLarge()
+        raw = self.rfile.read(n) if n else b""
         try:
             return json.loads(raw.decode("utf-8")) if raw else {}
         except Exception:
@@ -230,67 +336,130 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/":
             self._send_dashboard()
         elif u.path == "/api/lines":
+            if self._reject_origin():
+                return
+            now = time.time()
             with LOCK:
+                _prune_reports_locked(now)
                 payload = {"gateway": GATEWAY_VERSION, "checkedAt": STATE["checkedAt"],
-                           "lines": dict(STATE["lines"]), "reports": dict(REPORTS)}
+                           "lines": dict(STATE["lines"]), "reports": copy.deepcopy(REPORTS)}
             self._send_json(payload)
         elif u.path == "/api/probe":
-            if self._reject_origin():
+            if self._reject_origin(probe=True):
+                return
+            if self._require_client(probe=True):
                 return
             video_url = (q.get("url") or [""])[0].strip()
             line_id = (q.get("line") or [""])[0].strip()
             if not video_url.startswith(("http://", "https://")):
-                self._send_json({"ok": False, "error": "缺少合法的 url 参数"}, 400)
+                self._send_probe_json({"ok": False, "error": "缺少合法的 url 参数"}, 400)
                 return
             line_def = next((l for l in line_checker.parse_config_lines(CONFIG_JS)
                              if l["id"] == line_id), None)
             if not line_def:
-                self._send_json({"ok": False, "error": "未知线路 id"}, 400)
+                self._send_probe_json({"ok": False, "error": "未知线路 id"}, 400)
                 return
-            # 隐私边界:单线探测——视频地址只出现在用户自己选中的那条线路的请求里
-            rec = probe_parse(line_def, video_url, self.probe_timeout)
-            self._send_json({"gateway": GATEWAY_VERSION, "line": rec})
+            if "prefix" in q and q["prefix"] != [line_def["prefix"]]:
+                self._send_probe_json({"ok": False, "error": "线路地址已变化，请刷新体检"}, 409)
+                return
+            if not _try_begin_probe_request():
+                self._send_probe_json({"ok": False, "error": "预检繁忙,请稍后重试"},
+                                      429, {"Retry-After": "1"})
+                return
+            if not _acquire_probe(blocking=False):
+                _end_probe_request()
+                self._send_probe_json({"ok": False, "error": "预检繁忙,请稍后重试"},
+                                      429, {"Retry-After": "1"})
+                return
+            try:
+                # 隐私边界:单线探测——视频地址只出现在用户自己选中的那条线路的请求里
+                rec = probe_parse(line_def, video_url, self.probe_timeout)
+            finally:
+                _release_probe()
+                _end_probe_request()
+            self._send_probe_json({"gateway": GATEWAY_VERSION, "line": rec})
         elif u.path == "/api/best":
-            if self._reject_origin():
+            if self._reject_origin(probe=True):
+                return
+            if self._require_client(probe=True):
                 return
             video_url = (q.get("url") or [""])[0].strip()
             if not video_url.startswith(("http://", "https://")):
-                self._send_json({"ok": False, "error": "缺少合法的 url 参数"}, 400)
+                self._send_probe_json({"ok": False, "error": "缺少合法的 url 参数"}, 400)
                 return
             exclude = set(filter(None, (q.get("exclude") or [""])[0].split(",")))
             fresh = (q.get("fresh") or ["0"])[0] == "1"
+            key = (video_url, tuple(sorted(exclude)))
             with LOCK:
-                cached = BEST_CACHE.get(video_url)
-                if cached and not fresh and time.time() - cached["ts"] < BEST_CACHE_TTL:
-                    self._send_json(cached["result"])
-                    return
-            result = self._best(video_url, exclude)
+                now = time.time()
+                for old in [k for k, v in BEST_CACHE.items() if now - v["ts"] >= BEST_CACHE_TTL]:
+                    del BEST_CACHE[old]
+                cached = BEST_CACHE.get(key)
+            if cached and not fresh:
+                self._send_probe_json(cached["result"])
+                return
+            if not _try_begin_probe_request():
+                self._send_probe_json({"ok": False, "error": "预检繁忙,请稍后重试"},
+                                      429, {"Retry-After": "1"})
+                return
+            try:
+                result = self._best(video_url, exclude)
+            finally:
+                _end_probe_request()
             with LOCK:
-                BEST_CACHE[video_url] = {"ts": time.time(), "result": result}
-            self._send_json(result)
+                if key not in BEST_CACHE and len(BEST_CACHE) >= 32:
+                    del BEST_CACHE[min(BEST_CACHE, key=lambda k: BEST_CACHE[k]["ts"])]
+                BEST_CACHE[key] = {"ts": time.time(), "result": result}
+            self._send_probe_json(result)
         else:
             self._send_json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
         u = urlparse(self.path)
-        body = self._read_body()   # 先读完请求体再判断,避免拒答后残余字节被当成下一个请求
+        try:
+            body = self._read_body()   # 先读完请求体再判断,避免拒答后残余字节被当成下一个请求
+        except RequestBodyTooLarge:
+            self._send_json({"ok": False, "error": "请求体过大(上限 %d 字节)" % MAX_BODY_BYTES},
+                            413, {"Connection": "close"})
+            return
+        except InvalidBodyLength:
+            self._send_json({"ok": False, "error": "无效的 Content-Length"},
+                            400, {"Connection": "close"})
+            return
         if u.path != "/api/report":
             self._send_json({"ok": False, "error": "not found"}, 404)
             return
         if self._reject_origin():
             return
+        if self._require_client():
+            return
         if body is None:
             self._send_json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
             return
-        line_id = str(body.get("lineId") or "")[:64]
-        if not line_id:
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
+            return
+        raw_line_id = body.get("lineId")
+        if not isinstance(raw_line_id, str) or not raw_line_id.strip():
             self._send_json({"ok": False, "error": "缺少 lineId"}, 400)
             return
+        line_id = raw_line_id.strip()
+        valid_ids = {l["id"] for l in line_checker.parse_config_lines(CONFIG_JS)}
+        if line_id not in valid_ids:
+            self._send_json({"ok": False, "error": "未知线路 id"}, 400)
+            return
         platform = str(body.get("platform") or "")[:24]
+        ok = body.get("ok")
+        if not isinstance(ok, bool):
+            self._send_json({"ok": False, "error": "ok 必须为布尔值"}, 400)
+            return
         now = time.time()
         with LOCK:
-            rec = REPORTS.setdefault(line_id, {"ok": 0, "fail": 0, "lastFailAt": 0, "platforms": {}})
-            if body.get("ok"):
+            _prune_reports_locked(now)
+            rec = REPORTS.setdefault(line_id, {"ok": 0, "fail": 0, "lastAt": now,
+                                               "lastFailAt": 0, "platforms": {}})
+            rec["lastAt"] = now
+            if ok:
                 rec["ok"] += 1
             else:
                 rec["fail"] += 1
@@ -298,11 +467,8 @@ class Handler(BaseHTTPRequestHandler):
             if platform:   # 平台维度聚合(与前端 lineStats 同口径:全局+平台各一笔)
                 plats = rec.setdefault("platforms", {})
                 p = plats.setdefault(platform, {"ok": 0, "fail": 0})
-                p["ok" if body.get("ok") else "fail"] += 1
-            # 顺手清理过期失败记忆与过旧的预检缓存
-            for k in [k for k, v in REPORTS.items()
-                      if v["lastFailAt"] and now - v["lastFailAt"] > REPORT_TTL and not v["ok"]]:
-                REPORTS.pop(k, None)
+                p["ok" if ok else "fail"] += 1
+            # 顺手清理过旧的预检缓存
             for k in [k for k, v in BEST_CACHE.items() if now - v["ts"] > 3600]:
                 BEST_CACHE.pop(k, None)
         self._send_json({"ok": True})
@@ -312,9 +478,17 @@ class Handler(BaseHTTPRequestHandler):
         lines = [l for l in line_checker.parse_config_lines(CONFIG_JS)
                  if l["id"] not in exclude]
         results = []
+
+        def run(line):
+            _acquire_probe(blocking=True)
+            try:
+                return probe_parse(line, video_url, self.probe_timeout)
+            finally:
+                _release_probe()
+
         if lines:
-            with ThreadPoolExecutor(max_workers=10) as ex:
-                futs = [ex.submit(probe_parse, l, video_url, self.probe_timeout) for l in lines]
+            with ThreadPoolExecutor(max_workers=min(PROBE_CONCURRENCY, len(lines))) as ex:
+                futs = [ex.submit(run, l) for l in lines]
                 results = [f.result() for f in as_completed(futs)]
         order = {"up": 0, "blocked": 1, "down": 2}
         results.sort(key=lambda r: (order.get(r["status"], 3), r["ms"] if r["ms"] is not None else 9e9))
@@ -352,27 +526,58 @@ DASHBOARD_HTML = """<!doctype html>
   pre{background:#1a2028;border-radius:8px;padding:10px;font-size:12px;overflow:auto;white-space:pre-wrap}
 </style></head><body>
 <h1>解析线路网关 <small id="meta"></small></h1>
+<p class="meta">全线测试会将地址发送给所有默认站点。仅使用已获授权的公开测试链接，勿含私人参数。</p>
 <form onsubmit="return testBest(event)">
   <input id="u" placeholder="粘贴视频地址,测试 /api/best 预检" size="40">
-  <button>预检</button>
+  <button>测试全部线路</button>
 </form>
 <pre id="out">预检结果会显示在这里</pre>
 <table><thead><tr><th>状态</th><th>线路</th><th>延迟</th><th>说明</th><th>回报(ok/fail)</th></tr></thead>
 <tbody id="rows"></tbody></table>
 <p class="meta" id="checked"></p>
 <script>
+const clientHeaders={'X-VVPRO-Client':'vvpro-web'};
+function cell(text, cls){
+  const td=document.createElement('td');
+  td.textContent=String(text ?? '-');
+  if(cls) td.className=cls;
+  return td;
+}
 async function refresh(){
   try{
-    const d = await (await fetch('/api/lines',{cache:'no-store'})).json();
+    const d = await (await fetch('/api/lines',{cache:'no-store',headers:clientHeaders})).json();
     document.getElementById('meta').textContent = d.gateway;
     document.getElementById('checked').textContent = d.checkedAt ? '最近体检:' + d.checkedAt : '尚未完成首轮体检…';
     const order={up:0,blocked:1,down:2,unknown:3};
-    const rows=Object.entries(d.lines).sort((a,b)=>(order[a[1].status]??9)-(order[b[1].status]??9));
-    document.getElementById('rows').innerHTML = rows.map(([id,s])=>{
+    const entries=Object.entries(d.lines||{}).sort((a,b)=>{
+      const as=String((a[1]&&a[1].status)||'unknown');
+      const bs=String((b[1]&&b[1].status)||'unknown');
+      return (order[as]??9)-(order[bs]??9);
+    });
+    const rows=document.getElementById('rows');
+    rows.textContent='';
+    for(const [id,s0] of entries){
+      const s=s0||{};
+      const status=String(s.status||'unknown');
+      const cls=['up','down','blocked','unknown'].includes(status)?status:'unknown';
       const r=d.reports&&d.reports[id];
-      return '<tr><td class="'+s.status+'">'+s.status+'</td><td>'+id+'</td><td>'+(s.ms?s.ms+'ms':'-')+
-             '</td><td>'+(s.note||'')+'</td><td class="meta">'+(r?r.ok+'/'+r.fail:'-')+'</td></tr>';
-    }).join('') || '<tr><td colspan="5" class="meta">还没有数据</td></tr>';
+      const tr=document.createElement('tr');
+      tr.appendChild(cell(status,cls));
+      tr.appendChild(cell(id));
+      tr.appendChild(cell(s.ms?s.ms+'ms':'-'));
+      tr.appendChild(cell(s.note||''));
+      tr.appendChild(cell(r?r.ok+'/'+r.fail:'-','meta'));
+      rows.appendChild(tr);
+    }
+    if(!entries.length){
+      const tr=document.createElement('tr');
+      const td=document.createElement('td');
+      td.colSpan=5;
+      td.className='meta';
+      td.textContent='还没有数据';
+      tr.appendChild(td);
+      rows.appendChild(tr);
+    }
   }catch(e){ document.getElementById('checked').textContent = '读取失败:'+e; }
   setTimeout(refresh, 15000);
 }
@@ -382,7 +587,7 @@ async function testBest(ev){
   if(!u) return false;
   document.getElementById('out').textContent='探测中…(全部线路并发,约 2~8 秒)';
   try{
-    const d=await (await fetch('/api/best?url='+encodeURIComponent(u)+'&fresh=1',{cache:'no-store'})).json();
+    const d=await (await fetch('/api/best?url='+encodeURIComponent(u)+'&fresh=1',{cache:'no-store',headers:clientHeaders})).json();
     document.getElementById('out').textContent=JSON.stringify(d,null,2);
     refresh();
   }catch(e){ document.getElementById('out').textContent='失败:'+e; }
@@ -399,11 +604,14 @@ def main():
     ap.add_argument("--port", type=int, default=8787, help="监听端口(默认 8787)")
     ap.add_argument("--interval", type=int, default=300, help="后台体检间隔秒数(默认 300)")
     ap.add_argument("--timeout", type=int, default=10, help="首页体检单站超时秒数(默认 10)")
-    ap.add_argument("--probe-timeout", type=int, default=7, help="/api/best 预检单站超时秒数(默认 7)")
+    ap.add_argument("--probe-timeout", type=int, default=7, help="/api/probe、/api/best 预检单站超时秒数(默认 7)")
     ap.add_argument("--no-browser", action="store_true", help="体检不启用无头浏览器复核(更快,但可能保守)")
     ap.add_argument("--allow", action="append", default=[], help="额外放行的 Origin(可重复)")
+    ap.add_argument("--allow-null", action="store_true",
+                    help="允许 Origin: null(仅限可信 file:// 页面;null 无法验证来源,沙箱/跨站页面也可能使用,有 CSRF 风险)")
     args = ap.parse_args()
     Handler.allow_extra = frozenset(o.lower().rstrip("/") for o in args.allow)
+    Handler.allow_null = args.allow_null
     Handler.probe_timeout = args.probe_timeout
 
     threading.Thread(target=sweep_loop, args=(args,), daemon=True).start()

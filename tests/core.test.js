@@ -217,12 +217,8 @@ test('缺测不计入可达率，也不构成连续三次失败', () => {
 test('有时间戳的反馈半衰期为 7 天，30 天到期，同平台优先', () => {
   const now = Date.now();
   const score = (days, platform) =>
-    routes.feedback(
-      [{ id: 'a', at: now - days * routes.DAY, platform: 'P', kind: 'ok' }],
-      'a',
-      platform,
-      now
-    ).score;
+    routes.feedback([{ id: 'a', at: now - days * routes.DAY, platform: 'P', kind: 'ok' }], 'a', platform, now)
+      .score;
   assert.strictEqual(score(0, 'Q'), 2 / 3);
   assert.strictEqual(score(7, 'Q'), 1.5 / 2.5);
   assert.strictEqual(score(30, 'P'), 0.5);
@@ -345,4 +341,42 @@ test('导出的 JSON 保留分组与偏好，排除订阅信息，合并时跳�
     ['duplicate', 'add']
   );
   assert.strictEqual(directory.enabled(merged.state)[0].group, '家庭');
+});
+
+test('快测的 opaque 响应不能覆盖错误状态或给未知线路加绿色标记', () => {
+  const now = Date.now();
+  const browser = { status: 'unknown', source: 'browser', ms: 10, at: now };
+  for (const status of ['down', 'blocked', 'up']) {
+    const rec = routes.health({ tool: { source: 'tool', status, at: now }, browser }, now);
+    assert.strictEqual(rec.status, status);
+    assert.strictEqual(rec.localMs, 10);
+  }
+  assert.strictEqual(routes.health({ browser }, now).status, 'unknown');
+});
+
+test('网关、本机网络失败和每日快照分别过期，来源可回退', () => {
+  const now = Date.now();
+  const records = {
+    tool: { status: 'blocked', source: 'tool', at: now },
+    gateway: { status: 'up', source: 'gateway', at: now },
+    browser: { status: 'down', source: 'browser', at: now },
+  };
+  assert.strictEqual(routes.health(records, now).status, 'down');
+  assert.strictEqual(routes.health(records, now + 600001).status, 'up');
+  assert.strictEqual(routes.health(records, now + 900001).status, 'blocked');
+  assert.strictEqual(routes.health(records, now + 3 * routes.DAY + 1).status, 'unknown');
+  assert.strictEqual(routes.health(records, now - 1).status, 'unknown');
+  assert.strictEqual(routes.fresh('tool', NaN, now), false);
+});
+
+test('超时自动换线不选近期失败、被拦和失效的入口，手动保留', () => {
+  const risk = [row('a', { recent: true }), row('b', { state: 'down' }), row('c', { state: 'blocked' })];
+  assert.strictEqual(routes.rank(risk).length, 3);
+  assert.strictEqual(routes.automatic(routes.rank(risk)), undefined);
+  assert.strictEqual(routes.automatic(routes.rank([...risk, row('d', { state: 'unknown' })])).id, 'd');
+});
+
+test('本机收到未知状态的快速响应不构成速度加分', () => {
+  const rows = [row('a', { state: 'unknown' }), row('b', { state: 'unknown', localMs: 10 })];
+  assert.strictEqual(routes.rank(rows)[0].id, 'a');
 });

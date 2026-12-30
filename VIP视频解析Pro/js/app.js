@@ -138,6 +138,7 @@
   const saveLines = () => LS.set(KEYS.active, activeLineId);
   function syncDirectory() {
     const next = directoryApi.enabled(directory);
+    for (const line of directory.lines) if (line.disabled) delete lineStatus[line.id];
     const stale = new Set(
       applied.lines
         .filter((old) => !directory.lines.some((x) => x.id === old.id && x.prefix === old.prefix))
@@ -190,39 +191,39 @@
    * 1) tools/line_checker.py（Scrapling 深度体检）生成的 js/lines-status.js 快照
    * 2) 页面内「⚡ 体检」按钮的浏览器快速探测（no-cors，只能判断可达性）
    */
-  let lineStatus = {}; // id -> { status, code, ms, title, note, checkedAt, source }
-  let snapshotTime = null;
+  const lineStatus = Object.create(null); // id -> {tool, browser, gateway}
   let checking = false;
 
   const STATUS_META = {
     up: { cls: 'st-up', label: '站点可达' },
     blocked: { cls: 'st-blocked', label: '被拦' },
     down: { cls: 'st-down', label: '未连通' },
-    unknown: { cls: 'st-unknown', label: '未体检' },
+    unknown: { cls: 'st-unknown', label: '状态未知' },
   };
 
-  const statusOf = (id) => lineStatus[id] || { status: 'unknown' };
-
-  function applyStatus(id, rec) {
-    if (!lines.some((x) => x.id === id)) return;
-    lineStatus[id] = rec;
+  const statusOf = (id) => engine.health(lineStatus[id], Date.now());
+  function storeHttp(source, snapshot) {
+    const at = Date.parse(snapshot?.checkedAt);
+    for (const line of applied.lines) {
+      const records = (lineStatus[line.id] ||= {});
+      const entry = snapshot?.lines?.[line.id];
+      if (
+        line.disabled ||
+        !defaultRoute(line) ||
+        !entry ||
+        (source === 'gateway' && entry.prefix !== line.prefix)
+      ) {
+        delete records[source];
+        continue;
+      }
+      records[source] = { ...entry, source, at };
+    }
   }
 
   function applySnapshot(snapshot) {
-    if (!snapshot || !snapshot.lines) return;
-    snapshotTime = snapshot.checkedAt || null;
-    Object.entries(snapshot.lines).forEach(([id, s]) => {
-      // 网关是分钟级实时体检,优先级高于每日快照;已合并网关数据的线路不再被快照覆盖
-      if (
-        !lines.some((l) => l.id === id && defaultRoute(l)) ||
-        ['browser', 'gateway'].includes(lineStatus[id]?.source)
-      )
-        return;
-      lineStatus[id] = Object.assign({}, lineStatus[id], s, { source: 'tool' });
-    });
+    storeHttp('tool', snapshot);
     renderLines();
     renderLineEditor();
-    renderStatusSummary();
   }
 
   function originOf(prefix) {
@@ -233,120 +234,153 @@
     }
   }
 
-  function quickCheck() {
+  async function quickCheck() {
     if (checking) return;
     checking = true;
-    if ($('#health').open) renderHealth();
     const btn = $('#checkBtn');
-    btn.textContent = '⏳ 体检中…';
+    btn.textContent = '体检中…';
     btn.disabled = true;
-    let pending = lines.length;
-
-    const settle = () => {
-      if (--pending > 0) return;
-      checking = false;
-      renderLines();
-      btn.textContent = '⚡ 体检';
-      btn.disabled = false;
-      const up = lines.filter((l) => statusOf(l.id).status === 'up').length;
-      toast('查完了：' + up + '/' + lines.length + ' 条通');
-    };
-
-    lines.forEach((line) => {
+    if ($('#health').open) renderHealth();
+    // Subscription directories may contain 200 lines. Check each origin once, at most six at a time.
+    const groups = new Map();
+    for (const line of lines) {
       const home = originOf(line.prefix);
-      const record = (rec) => {
-        if (lines.some((x) => x.id === line.id && x.prefix === line.prefix)) applyStatus(line.id, rec);
-      };
-      if (!home) {
-        applyStatus(line.id, { status: 'down', note: '接口地址无效', source: 'browser' });
-        settle();
-        return;
-      }
-      const t0 = performance.now();
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 8000);
-      // no-cors 模式：任何 HTTP 响应都算「可达」，网络层失败才算「不可达」（粗粒度）
-      fetch(home, {
-        mode: 'no-cors',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-        cache: 'no-store',
-        redirect: 'follow',
-        signal: ctrl.signal,
-      })
-        .then(() =>
-          record({
-            status: 'up',
-            ms: Math.round(performance.now() - t0),
-            source: 'browser',
-            note: '浏览器快速探测可达',
-          })
-        )
-        .catch(() => record({ status: 'down', source: 'browser', note: '浏览器探测不可达' }))
-        .finally(() => {
+      if (!home || prefixPointsAtSelf(line.prefix)) continue;
+      if (!groups.has(home)) groups.set(home, []);
+      groups.get(home).push(line);
+    }
+    const queue = groups.entries();
+    let received = 0;
+    async function worker() {
+      for (const [home, group] of queue) {
+        const enabled = () =>
+          group.filter((line) => lines.some((x) => x.id === line.id && x.prefix === line.prefix));
+        if (!enabled().length) continue;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        const start = performance.now();
+        let result;
+        try {
+          await fetch(home, {
+            mode: 'no-cors',
+            credentials: 'omit',
+            referrerPolicy: 'no-referrer',
+            cache: 'no-store',
+            redirect: 'follow',
+            signal: ctrl.signal,
+          });
+          result = {
+            status: 'unknown',
+            ms: Math.max(1, Math.round(performance.now() - start)),
+            note: '本机收到响应，无法读取 HTTP 状态',
+          };
+          received++;
+        } catch {
+          result = { status: 'down', note: '本机未连通' };
+        } finally {
           clearTimeout(timer);
-          settle();
-        });
-    });
+        }
+        for (const line of enabled()) {
+          const records = (lineStatus[line.id] ||= {});
+          records.browser = { ...result, source: 'browser', at: Date.now() };
+        }
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(6, groups.size) }, worker));
+      toast('本机收到 ' + received + ' 个站点的响应，未验证播放');
+    } finally {
+      checking = false;
+      btn.textContent = '体检';
+      btn.disabled = false;
+      renderLines();
+      renderRun();
+    }
   }
 
   let currentUrl = '',
     frameLoaded = false;
   let lineStats = LS.get('vvpro.confirmedStats', {});
   if (!lineStats || typeof lineStats !== 'object') lineStats = {};
+  function snapshotLabel() {
+    const time = Date.parse(window.LINES_STATUS?.checkedAt);
+    if (!Number.isFinite(time)) return '暂无每日快照';
+    const expired = !engine.fresh('tool', time, Date.now());
+    return '每日快照 ' + new Date(time).toLocaleString() + (expired ? '（已过期，仅供回顾）' : '');
+  }
   function renderStatusSummary() {
-    const known = lines.filter((l) => statusOf(l.id).status !== 'unknown');
+    const known = lines.map((l) => statusOf(l.id)).filter((r) => r.status !== 'unknown');
     const el = $('#statusSummary');
     el.hidden = !known.length;
-    el.textContent =
-      known.filter((l) => statusOf(l.id).status === 'up').length + '/' + lines.length + ' 可达';
+    el.textContent = known.filter((r) => r.status === 'up').length + '/' + known.length + ' 已测可达';
     el.title =
-      '入口体检不代表实际播放。最近快照：' +
-      (snapshotTime ? new Date(snapshotTime).toLocaleString() : '无');
+      '启用 ' +
+      lines.length +
+      ' 条，状态未知 ' +
+      (lines.length - known.length) +
+      ' 条。入口体检不代表实际播放。' +
+      snapshotLabel();
   }
   const GATEWAY = (window.GATEWAY && window.GATEWAY.enabled !== false && window.GATEWAY.base) || null;
   let gatewayOn = false;
 
-  function gwFetch(path, opts) {
-    opts = opts || {};
+  const gatewayHeaders = { 'X-VVPRO-Client': 'vvpro-web' };
+  let gatewayEpoch = 0;
+  async function gwFetch(path, timeout) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 3000);
-    return fetch(
-      GATEWAY + path,
-      Object.assign({ cache: 'no-store' }, opts, { signal: ctrl.signal })
-    ).finally(() => clearTimeout(timer));
-  }
-
-  function applyGatewayStatus(data) {
-    if (!data || !data.lines) return;
-    if (data.checkedAt) snapshotTime = data.checkedAt;
-    Object.entries(data.lines).forEach(([id, s]) => {
-      if (lines.some((l) => l.id === id && defaultRoute(l))) lineStatus[id] = { ...s, source: 'gateway' };
-    });
-    renderLines();
-    renderLineEditor();
-    renderStatusSummary();
-  }
-
-  function pingGateway() {
-    if (!GATEWAY) return;
-    gwFetch('/api/lines', { timeout: 1500 })
-      .then((r) => r.json())
-      .then((data) => {
-        gatewayOn = true;
-        applyGatewayStatus(data);
-      })
-      .catch(() => {
-        gatewayOn = false;
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(GATEWAY + path, {
+        headers: gatewayHeaders,
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        redirect: 'error',
+        signal: ctrl.signal,
       });
+      if (!res.ok) throw Error('网关暂不可用');
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function disconnectGateway() {
+    gatewayEpoch++;
+    gatewayOn = false;
+    storeHttp('gateway', null);
+    renderLines();
+    renderRun();
+  }
+
+  async function pingGateway() {
+    if (!GATEWAY || !$('#gateway').checked) return;
+    const epoch = gatewayEpoch;
+    try {
+      const data = await gwFetch('/api/lines', 1500);
+      if (epoch !== gatewayEpoch || !$('#gateway').checked) return;
+      if (!data?.lines || !engine.fresh('gateway', Date.parse(data.checkedAt), Date.now()))
+        throw Error('网关状态过期');
+      gatewayOn = true;
+      storeHttp('gateway', data);
+      renderLines();
+      renderRun();
+    } catch {
+      if (epoch === gatewayEpoch && gatewayOn) disconnectGateway();
+    }
   }
 
   function reportGateway(lineId, ok, platform) {
-    if (!$('#gateway').checked || !GATEWAY || !gatewayOn || !lineId) return;
+    const gateway = lineStatus[lineId]?.gateway;
+    if (!$('#gateway').checked || !GATEWAY || !gatewayOn || !engine.fresh('gateway', gateway?.at, Date.now()))
+      return;
     try {
       fetch(GATEWAY + '/api/report', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...gatewayHeaders, 'Content-Type': 'application/json' },
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        redirect: 'error',
         keepalive: true,
         body: JSON.stringify({ lineId: lineId, ok: !!ok, platform: platform || '' }),
       }).catch(() => {
@@ -361,16 +395,18 @@
     // 只在首次播放(非自动换线链)时预检,且只探测当前这一条线路:
     // 视频地址不广播给其它站点。当前线明确挂了才用静态择线预切(8 秒盲等由兜底机制负责)。
     try {
-      const res = await gwFetch(
-        '/api/probe?url=' + encodeURIComponent(url) + '&line=' + encodeURIComponent(line.id),
-        { timeout: 13000 }
+      const epoch = gatewayEpoch;
+      const gateway = lineStatus[line.id]?.gateway;
+      if (gateway?.prefix !== line.prefix || !engine.fresh('gateway', gateway.at, Date.now())) return;
+      const data = await gwFetch(
+        '/api/probe?' + new URLSearchParams({ url, line: line.id, prefix: line.prefix }),
+        8000
       );
-      const data = await res.json();
-      const rec = data && data.line;
-      if (!rec || rec.status !== 'down') return; // 活着/被拦/未知 → 不打扰
+      const rec = data?.line;
+      if (epoch !== gatewayEpoch || rec?.id !== line.id || rec.status !== 'down') return;
       if (frameLoaded || activeLineId !== line.id || !autoSwitch) return; // 已加载成功,别折腾
       if (currentUrl !== url) return; // 用户已换视频
-      if (session === attempt && $('#gateway').checked) finishAttempt(attempt, 'timeout');
+      if (session === attempt && $('#gateway').checked) finishAttempt(attempt, 'preflight');
     } catch (e) {
       /* 网关不在或超时,静默 */
     }
@@ -429,7 +465,8 @@
         line.prefix + '{视频地址}',
         '状态：' + meta.label + (st.note ? '（' + st.note + '）' : ''),
       ];
-      if (st.ms) bits.push('延迟：' + st.ms + 'ms');
+      if (st.http?.ms) bits.push('HTTP 体检：' + st.http.ms + ' ms');
+      if (st.localMs) bits.push('本机响应：' + st.localMs + ' ms，无法读取状态码');
       // 保留 2.0 累计反馈用于悬停说明。仅使用带时间戳的事件参与推荐。
       const fmtStat = (rec, label) => {
         if (!rec) return null;
@@ -506,7 +543,8 @@
 
   function recentlyFailed(id) {
     const ts = failMemo[id];
-    return !!ts && Date.now() - ts < FAIL_MEMO_TTL;
+    const age = Date.now() - ts;
+    return Number.isFinite(ts) && age >= 0 && age < FAIL_MEMO_TTL;
   }
 
   /* ---------- 线路质量统计（本地长期学习，带平台维度） ----------
@@ -547,6 +585,7 @@
     loading: '加载中',
     loaded: '待确认',
     timeout: '超时',
+    preflight: '网关预检未连通',
     ok: '已确认',
     black: '黑屏',
     error: '加载失败',
@@ -585,8 +624,11 @@
       );
       const st = statusOf(line.id);
       const state = st.status;
-      const localMs = st.source === 'browser' && state === 'up' ? st.ms : 0;
-      const paused = history.paused && !(st.source === 'gateway' && state === 'up');
+      const localMs = st.localMs;
+      const paused =
+        history.paused &&
+        engine.fresh('tool', Date.parse(window.LINES_STATUS?.checkedAt), now) &&
+        !(st.source === 'gateway' && state === 'up');
       return {
         id: line.id,
         name: line.name,
@@ -601,10 +643,12 @@
       };
     });
   }
-  function choose(url, tried = [], previous) {
+  function choose(url, tried = [], previous, automatic = false) {
     const rows = routeRows(url);
     if (!tried.length && explicitLine) return rows.find((r) => r.id === activeLineId);
-    return engine.rank(rows, tried, previous)[0];
+    const ranked = engine.rank(rows, tried, previous);
+    // Only an explicit pick or a manual switch may retry a known failed provider.
+    return automatic || !tried.length ? engine.automatic(ranked) : ranked[0];
   }
   function preview() {
     const url = normalizeUrl(input.value);
@@ -615,12 +659,12 @@
     const row = choose(url, [], library.history.find((x) => x.url === url)?.lineId);
     const title = platformOf(url) || '播放页';
     const why = !row
-      ? '暂无候选，请手动选线'
+      ? '暂无推荐，请手动选线'
       : explicitLine
         ? '手动指定'
         : row.feedback.matched
           ? '参考本机平台反馈'
-          : row.localMs
+          : row.state === 'up' && row.localMs
             ? '本机响应 ' + row.localMs + ' ms'
             : STATUS_META[row.state]?.label;
     $('#recText').textContent =
@@ -629,9 +673,7 @@
 
   function renderHealth() {
     const rows = routeRows(null);
-    const time = window.LINES_STATUS?.checkedAt;
-    $('#healthTime').textContent =
-      (time ? '每日快照 ' + new Date(time).toLocaleString() : '暂无每日快照') + ' · 趋势按 UTC 日期统计';
+    $('#healthTime').textContent = snapshotLabel() + ' · 趋势按 UTC 日期统计';
     $('#probeBtn').disabled = checking;
     $('#probeBtn').textContent = checking ? '正在体检…' : '本机体检';
     pruneLog();
@@ -639,7 +681,12 @@
     $('#healthSample').textContent =
       '本机近 30 天 · 发起 ' + m.total + ' 次，确认能播 ' + m.confirmed + ' 次';
     const cards = [
-      ['当前入口可达', rows.filter((r) => r.state === 'up').length + ' / ' + rows.length],
+      [
+        '可达 / 已知状态',
+        rows.filter((r) => r.state === 'up').length +
+          ' / ' +
+          rows.filter((r) => r.state !== 'unknown').length,
+      ],
       ['首条确认占比', m.total ? Math.round((100 * m.first) / m.total) + '%' : '—'],
       ['平均确认耗时', m.confirmed ? (m.elapsed / 1000).toFixed(1) + ' 秒' : '—'],
       ['确认前平均换线', m.confirmed ? m.switches.toFixed(1) + ' 次' : '—'],
@@ -691,12 +738,17 @@
         const counts = {};
         for (const e of log.events.filter((e) => e.id === r.id)) counts[e.kind] = (counts[e.kind] || 0) + 1;
         const info = el('div', null, 'health-details');
-        const source =
-          { browser: '本机体检', tool: '每日快照', gateway: '本机网关' }[statusOf(r.id).source] || '未体检';
+        const { http, local } = statusOf(r.id);
+        const source = http
+          ? (http.source === 'gateway' ? '本机网关' : '每日快照') + ' · ' + STATUS_META[http.status].label
+          : '暂无有效 HTTP 体检';
+        if (local) info.append(el('div', local.note + ' · ' + new Date(local.at).toLocaleTimeString()));
         info.append(
           el(
             'div',
-            '当前来源 · ' + source + '　' + (r.paused ? '连续 3 天未连通，恢复后自动加入推荐' : '')
+            source +
+              (r.paused ? ' · 连续 3 天未连通，暂停推荐' : '') +
+              (r.recent ? ' · 近期失败，自动换线会跳过' : '')
           ),
           el(
             'div',
@@ -747,10 +799,12 @@
     saveLog();
     return { record, attempts: [], automatic: 0, switches: 0 };
   }
-  function nextCandidate(s) {
+  function nextCandidate(s, automatic = false) {
     return choose(
       currentUrl,
-      s.run.attempts.map((a) => a.id)
+      s.run.attempts.map((a) => a.id),
+      undefined,
+      automatic
     );
   }
   function renderRun() {
@@ -772,13 +826,13 @@
     $('#routeNote').textContent = !next
       ? '推荐线路已试完。可手动指定线路或重新加载。'
       : (s.run.automatic >= AUTO_SWITCH_MAX ? '已达到自动换线次数上限。' : '') +
-        '下一条推荐 · ' +
+        (next.weak || next.recent ? '仅可手动尝试 · ' : '下一条推荐 · ') +
         next.name;
   }
   function switchLine(automatic = false) {
     const s = session;
     if (!s?.run) return;
-    const next = nextCandidate(s);
+    const next = nextCandidate(s, automatic === true);
     if (!next) {
       renderRun();
       return;
@@ -800,6 +854,7 @@
   function finishAttempt(s, kind) {
     if (session !== s || !s?.run || !['loading', 'loaded'].includes(s.attempt.kind)) return;
     const ok = kind === 'ok';
+    const autoFailure = kind === 'timeout' || kind === 'preflight';
     const at = Date.now(),
       platform = platformOf(currentUrl);
     if (ok) {
@@ -819,12 +874,12 @@
     }
     log.events.push({ id: s.lineId, kind, at, platform });
     saveLog();
-    bumpStat(s.lineId, ok ? 'ok' : 'fail', platform, { bad: !ok && kind !== 'timeout' });
+    bumpStat(s.lineId, ok ? 'ok' : 'fail', platform, { bad: !ok && !autoFailure });
     reportGateway(s.lineId, ok, platform);
     renderLines();
     renderRun();
-    if (!ok && kind !== 'timeout') switchLine();
-    else if (kind === 'timeout' && autoSwitch && s.run.automatic < AUTO_SWITCH_MAX) switchLine(true);
+    if (!ok && !autoFailure) switchLine();
+    else if (autoFailure && autoSwitch && s.run.automatic < AUTO_SWITCH_MAX) switchLine(true);
   }
   $('#prevLineBtn').onclick = () => {
     const previous = [...session.run.attempts].reverse().find((a) => a.id !== session.lineId);
@@ -976,8 +1031,7 @@
       ['favorites', 'url'],
       ['following', 'series'],
     ]) {
-      if (has(list, item, key))
-        library[list] = [item, ...library[list].filter((x) => x[key] !== item[key])];
+      if (has(list, item, key)) library[list] = [item, ...library[list].filter((x) => x[key] !== item[key])];
     }
     persist();
     if (!updating) renderHistory();
@@ -1143,9 +1197,7 @@
       if (!episodes.length) throw Error();
       const show = { c, episodes };
       if (item) {
-        const i = episodes.findIndex(
-          (ep) => ep.url === item.url || c.name + ' · ' + ep.name === item.title
-        );
+        const i = episodes.findIndex((ep) => ep.url === item.url || c.name + ' · ' + ep.name === item.title);
         if (i >= 0) {
           episode(show, i, item);
           return;
@@ -1293,9 +1345,7 @@
     $('#lineActions').hidden = own;
     $('#routePanel').hidden = own;
     if (!own) {
-      $('#liveLine').replaceChildren(
-        ...lines.map((l) => new Option(l.name, l.id, false, l.id === line.id))
-      );
+      $('#liveLine').replaceChildren(...lines.map((l) => new Option(l.name, l.id, false, l.id === line.id)));
       $('#liveLine').onchange = (e) => selectLine(e.target.value);
     }
     $('#goodLineBtn').disabled = true;
@@ -1436,7 +1486,7 @@
   $('#gateway').onchange = (e) => {
     LS.set('vvpro.gateway', e.target.checked);
     if (e.target.checked) pingGateway();
-    else gatewayOn = false;
+    else disconnectGateway();
   };
   $('#flushBtn').onclick = () => {
     dismissSearch();
@@ -1492,8 +1542,7 @@
 
   $('#switchLineBtn').onclick = $('#loadingSwitchBtn').onclick = switchLine;
   $('#closePlayerBtn').onclick = closePlayer;
-  $('#reloadBtn').onclick = () =>
-    play(currentUrl, { skipHistory: true, start: session.item.position || 0 });
+  $('#reloadBtn').onclick = () => play(currentUrl, { skipHistory: true, start: session.item.position || 0 });
   $('#autoSwitchBtn').onclick = () => {
     autoSwitch = !autoSwitch;
     LS.set(KEYS.autoSwitch, autoSwitch);
@@ -1581,6 +1630,8 @@
   if ($('#gateway').checked) pingGateway();
   setInterval(() => {
     if ($('#gateway').checked) pingGateway();
+    renderLines();
+    renderRun();
   }, 60000);
   if (location.protocol !== 'file:' && 'serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});

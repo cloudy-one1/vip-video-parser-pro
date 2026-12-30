@@ -5,6 +5,33 @@
 })(
   (function () {
     const DAY = 86400000;
+    const ttl = { tool: 72 * 3600000, gateway: 15 * 60000, browser: 10 * 60000 };
+    function fresh(source, time, now) {
+      const age = now - time;
+      return Number.isFinite(time) && age >= 0 && age <= ttl[source];
+    }
+
+    // A no-cors response can be an error page. Keep its timing separate from HTTP evidence.
+    function health(records, now) {
+      const current = (key) => {
+        const r = records?.[key];
+        return r && fresh(key, r.at, now) ? r : null;
+      };
+      const local = current('browser');
+      const gateway = current('gateway');
+      const daily = current('tool');
+      const http = [gateway, daily].find((r) => ['up', 'blocked', 'down'].includes(r?.status));
+      const unreachable = local?.status === 'down';
+      const best = unreachable ? local : http || local;
+      return {
+        ...best,
+        status: unreachable ? 'down' : http?.status || 'unknown',
+        localMs: !unreachable && local?.ms > 0 ? local.ms : 0,
+        local,
+        http,
+      };
+    }
+
     function trend(daily, id, at) {
       const end = Date.parse(at);
       const days = Array.from({ length: 30 }, (_, i) => {
@@ -60,7 +87,7 @@
       return rows
         .filter((r) => !seen.has(r.id) && !r.paused && r.valid)
         .map((r) => {
-          const localSpeed = r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
+          const localSpeed = r.state === 'up' && r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
           const health = { up: 0.12, unknown: 0, blocked: -0.2, down: -0.35 }[r.state] || 0;
           const score = r.feedback.score + health + localSpeed + (r.id === previous ? 0.04 : 0);
           return {
@@ -90,6 +117,9 @@
         switches: mean('switches'),
       };
     }
-    return { trend, feedback, rank, metrics, DAY };
+    function automatic(rows) {
+      return rows.find((r) => !r.weak && !r.recent);
+    }
+    return { trend, feedback, rank, metrics, DAY, health, fresh, automatic };
   })()
 );

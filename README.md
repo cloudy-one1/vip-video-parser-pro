@@ -2,11 +2,11 @@
 
 <img src="VIP视频解析Pro/assets/icon.svg" width="68" alt="">
 
-# VIP 视频解析 Pro 2.2
+# VIP 视频解析 Pro 2.2.1
 
 **粘贴播放页智能选线，输入片名找剧集，打开视频直链接着看。**
 
-[打开在线版](https://cloudy-one1.github.io/vip-video-parser-pro/)　·　[手机预览](docs/mobile.png)　·　[本地运行](#本地运行)
+[打开公开版](https://cloudy-one1.github.io/vip-video-parser-pro/)　·　[手机预览](docs/mobile.png)　·　[本地运行](#本地运行)
 
 ![Pages 部署](https://github.com/cloudy-one1/vip-video-parser-pro/actions/workflows/pages-deploy.yml/badge.svg)
 ![解析线路](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/cloudy-one1/vip-video-parser-pro/main/.github/badges/lines.json)
@@ -67,10 +67,12 @@
 
 ## 智能选线与线路健康
 
+本机体检只向启用线路的站点首页发请求，同一站点只查一次，最多同时检查 6 个站点。浏览器收到 403 等错误页也会显示响应耗时。仅收到响应的线路显示为「状态未知」，不会因此优先推荐。
+
 1. **粘贴链接看推荐。** 参考站点可达性、近期失败、本机响应和上次使用的线路。同平台反馈权重更高，反馈每隔 7 天权重减半，30 天后退出评分。2.0 的旧反馈缺少时间戳，仅保留在累计说明里。
 2. **手动选择优先。** 展开「解析线路」可指定下一次使用的线路、编辑接口、调整顺序。播放时可用下拉菜单或主页面的 Alt + 1~9 切换。
-3. **换线不绕圈。** 「换线」会跳过本轮已试线路，优先考虑其他上游。开启自动换线后，每次等待页面加载最多 8 秒，一次解析最多自动切换 3 次。「上一条」可以主动返回已试线路，「停止尝试」会卸载当前页面。
-4. **查看健康中心。** 每条线路展示近 30 天的入口状态和近 7 天可达天数。每天取最后一次 UTC 快照，缺测留空。连续 3 天未连通会暂停推荐，恢复后重新参与，也可手动选择。点「本机体检」会向各线路首页发起请求，不附带视频地址。
+3. **换线不绕圈。** 「换线」会跳过本轮已试线路，优先考虑其他上游。开启自动换线后，每次等待页面加载最多 8 秒，一次解析最多自动切换 3 次。智能首选和超时自动切换会跳过未连通、被拦及近 30 分钟失败的线路。没有合适候选时等你手选。「上一条」可以主动返回已试线路，「停止尝试」会卸载当前页面。
+4. **查看健康中心。** 每条线路展示近 30 天的入口状态和近 7 天可达天数。每天取最后一次 UTC 快照，缺测留空。连续 3 天未连通会暂停推荐，恢复后重新参与，也可手动选择。本机快测有效 10 分钟，网关结果有效 15 分钟，每日快照有效 72 小时。网关关闭或失联后回退到仍有效的记录。过期快照只用于查看历史，趋势以快照日期为终点。
 
 ![线路健康中心，显示入口趋势与本机确认统计](docs/health.png)
 
@@ -122,10 +124,12 @@ python -m playwright install chromium
 python tests/browser_smoke.py
 python tests/routes_smoke.py
 python tests/subscriptions_smoke.py
+python tests/health_smoke.py
 ```
 
 - 在 `VIP视频解析Pro` 目录下执行 `python tools/line_checker.py --no-browser` 可使用 requests 做 HTTP 体检。快照与徽标由 [线路体检工作流](.github/workflows/line-check.yml) 定期更新，[看门狗](.github/workflows/watchdog.yml) 检查快照是否过期。
-- 本机网关可用 `python tools/gateway.py` 启动，在站点设置中手动启用。网关地址为 `127.0.0.1:8787`，播放预检会向网关传入视频地址。
+- 本机网关可选。在 `VIP视频解析Pro` 目录安装 `python -m pip install requests`，运行 `python tools/gateway.py --no-browser`。用 localhost 或 127.0.0.1 打开站点，在设置中启用网关。默认拒绝来源为 null 的请求，包括本地文件页。
+- 同时启用网关和自动换线后，首页首次尝试默认线路时，预检会把播放页地址交给本机网关，网关核对线路 ID 与地址后仅探测该线路。网关忙碌、无结果或配置不符时交由页面计时。网关预检失败和页面加载超时分别记录。网关仪表盘上的「测试全部线路」会将地址发送给每个默认站点，勿填私人链接。
 - 修改过滤规则后在仓库根目录分别运行 `python tools/gen_dnr.py` 和 `python tools/gen_engine.py`。
 - 推送到 `main` 或每日线路体检成功后由 [Deploy Pages](.github/workflows/pages-deploy.yml) 发布站点目录。修改离线资源列表时同步更新 `sw.js` 的缓存版本。
 
