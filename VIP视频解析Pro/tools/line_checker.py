@@ -261,7 +261,7 @@ def badge_color(ratio: float) -> str:
     return "red"
 
 
-STATUS_MARK = {"up": "🟢 可用", "blocked": "🟡 被拦", "down": "🔴 失效"}
+STATUS_MARK = {"up": "🟢 入口可达", "blocked": "🟡 被拦", "down": "🔴 失效"}
 
 
 def write_badge(path: Path, alive: int, total: int, date_str: str = "") -> None:
@@ -270,7 +270,7 @@ def write_badge(path: Path, alive: int, total: int, date_str: str = "") -> None:
     message 里带体检日期:静态 JSON 上的徽标不会自己过期,把日期写进文案,
     体检停摆时徽标原地不动但日期一眼可见,配合看门狗工作流兜底。
     """
-    message = f"{alive}/{total} 可用"
+    message = f"{alive}/{total} 入口可达"
     if date_str:
         message += f" · {date_str}"
     badge = {
@@ -298,7 +298,7 @@ def write_summary_md(path: Path, lines, results, alive: int, total: int, history
     lines_out = [
         "# 线路体检摘要\n\n"
         f"- 体检时间:{now}\n"
-        f"- 结果:**{alive}/{total} 可用**\n"
+        f"- 结果:**{alive}/{total} 入口可达**\n"
         "- 口径:HTTP 层探测(`--no-browser`);GitHub Actions runner 位于海外,"
         "个别国内站点可能因跨境网络差异被判异常,以本地深度体检为准\n"
     ]
@@ -426,7 +426,7 @@ def main():
     )
 
     alive = sum(1 for r in results.values() if r["status"] == "up")
-    print(f"\n完成:{alive}/{len(lines)} 可用。快照已写入 {out / 'lines-status.json'} 与 lines-status.js")
+    print(f"\n完成:{alive}/{len(lines)} 入口可达。快照已写入 {out / 'lines-status.json'} 与 lines-status.js")
 
     history = None
     if args.history:

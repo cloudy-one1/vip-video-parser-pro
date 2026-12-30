@@ -153,3 +153,36 @@ test('nextHealthyLine: 起点不存在返回 null', () => {
   const deps = mkDeps({});
   assert.strictEqual(core.nextHealthyLine(LINES, 'nope', [], true, null, deps), null);
 });
+
+const library = require('../VIP视频解析Pro/js/lib/library.js');
+
+test('片库迁移时收藏与最近 50 条历史独立', () => {
+  const old = Array.from({ length: 51 }, (_, time) => ({ time, url: 'https://film.test/' + time, fav: !time }));
+  const { history, favorites } = library.read(null, old);
+  assert.strictEqual(history.length, 50);
+  assert.strictEqual(history[0].time, 50);
+  assert.strictEqual(favorites[0].url, old[0].url);
+});
+
+test('备份不接受本地文件、带密码的链接、脚本或非法结构', () => {
+  for (const url of ['javascript:alert(1)', 'file:///movie', 'https://user:pw@film.test', 'blob:abc']) {
+    assert.strictEqual(library.clean({ url }), null);
+  }
+  assert.throws(() => library.read({ history: [] }));
+});
+
+test('看路径判断媒体类型，保留查询参数与片段', () => {
+  assert.ok(library.direct('https://film.test/clip.M3U8?id=1#t=3'));
+  assert.ok(library.direct('https://film.test/a.mp4'));
+  assert.ok(!library.direct('https://film.test/watch?next=video.mp4'));
+});
+
+test('合并追剧保留每部剧最新一集，进度不超出时长', () => {
+  const a = { url: 'https://film.test/a', time: 1, series: 'a:1' };
+  const b = { ...a, url: 'https://film.test/b', time: 2, duration: 100, position: 102 };
+  const merged = library.merge([b], [a], 'series');
+  assert.strictEqual(merged.length, 1);
+  assert.strictEqual(merged[0].url, b.url);
+  assert.strictEqual(merged[0].position, 100);
+  assert.strictEqual(library.clock(3661), '1:01:01');
+});
