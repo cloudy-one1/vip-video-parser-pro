@@ -5,6 +5,11 @@ name: Deploy Pages
 on:
   push:
     branches: [main]
+  # The snapshot commit uses GITHUB_TOKEN, so deploy on completion as well.
+  workflow_run:
+    workflows: ["线路体检"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -18,6 +23,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -25,6 +31,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
       - name: 站点瘦身(工具脚本与设计笔记不发布到线上)
         run: rm -rf "VIP视频解析Pro/tools" "VIP视频解析Pro/.hallmark"
       - name: Upload site

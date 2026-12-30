@@ -1,6 +1,6 @@
 // Only cache our static app shell. Private URLs, remote frames, media and searches stay out.
 const root = self.registration.scope;
-const cacheName = 'vip-pro-' + root + '-v2-1';
+const cacheName = 'vip-pro-' + root + '-v2-2';
 const assets = [
   '',
   'index.html',
@@ -14,6 +14,7 @@ const assets = [
   'js/config.js',
   'js/lines-status.js',
   'js/lib/core.js',
+  'js/lib/routes.js',
   'js/lib/library.js',
   'js/lib/catalog.js',
   'js/app.js',

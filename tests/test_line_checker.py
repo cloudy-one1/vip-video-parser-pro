@@ -10,9 +10,24 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1] / "VIP视频解析Pro" / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from line_checker import badge_color, classify, parse_config_lines, registrable  # noqa: E402
+from line_checker import badge_color, classify, daily_health, parse_config_lines, registrable  # noqa: E402
 
 HOME = "https://jx.example.com/"
+
+
+class DailyHealthTests(unittest.TestCase):
+    def test_utc_dates_and_replacement(self):
+        old = {"daily": {"2026-11-30": {"x": "up"}, "2026-12-01": {"x": "down"},
+                         "2026-12-30": {"x": "down"}}}
+        snap = {"checkedAt": "2026-12-31T04:00:00+08:00",
+                "lines": {"x": {"status": "up", "title": "ignore"}, "y": {"status": "other"}}}
+        self.assertEqual(daily_health(snap, old), {
+            "2026-12-01": {"x": "down"}, "2026-12-30": {"x": "up"}})
+
+    def test_missing_or_corrupt_history(self):
+        snap = {"checkedAt": "2026-12-01T10:00:00Z", "lines": {"x": {"status": "blocked"}}}
+        for previous in (None, [], {"daily": 123}):
+            self.assertEqual(daily_health(snap, previous), {"2026-12-01": {"x": "blocked"}})
 
 
 class ClassifyTests(unittest.TestCase):

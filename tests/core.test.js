@@ -30,8 +30,7 @@ test('normalizeUrl: 非 http(s) 协议拒绝', () => {
 /* ---------- parseEpisodes ---------- */
 test('parseEpisodes: 优选 m3u8 直链更多的组(非凡 share页坑)', () => {
   const playUrl =
-    '分享页$https://s/1.html#第1集$https://a/1.m3u8$$$' +
-    '第1集$https://a/1.m3u8#第2集$https://a/2.m3u8';
+    '分享页$https://s/1.html#第1集$https://a/1.m3u8$$$' + '第1集$https://a/1.m3u8#第2集$https://a/2.m3u8';
   const eps = core.parseEpisodes(playUrl);
   assert.strictEqual(eps.length, 2);
   assert.strictEqual(eps[0].url, 'https://a/1.m3u8');
@@ -157,7 +156,11 @@ test('nextHealthyLine: 起点不存在返回 null', () => {
 const library = require('../VIP视频解析Pro/js/lib/library.js');
 
 test('片库迁移时收藏与最近 50 条历史独立', () => {
-  const old = Array.from({ length: 51 }, (_, time) => ({ time, url: 'https://film.test/' + time, fav: !time }));
+  const old = Array.from({ length: 51 }, (_, time) => ({
+    time,
+    url: 'https://film.test/' + time,
+    fav: !time,
+  }));
   const { history, favorites } = library.read(null, old);
   assert.strictEqual(history.length, 50);
   assert.strictEqual(history[0].time, 50);
@@ -185,4 +188,75 @@ test('合并追剧保留每部剧最新一集，进度不超出时长', () => {
   assert.strictEqual(merged[0].url, b.url);
   assert.strictEqual(merged[0].position, 100);
   assert.strictEqual(library.clock(3661), '1:01:01');
+});
+
+const routes = require('../VIP视频解析Pro/js/lib/routes.js');
+const row = (id, extra = {}) => ({
+  id,
+  valid: true,
+  family: id,
+  state: 'up',
+  recent: false,
+  feedback: { score: 0.5 },
+  ...extra,
+});
+
+test('缺测不计入可达率，也不构成连续三次失败', () => {
+  const daily = { '2026-12-01': { a: 'up' }, '2026-12-03': { a: 'down' }, '2026-12-04': { a: 'down' } };
+  const h = routes.trend(daily, 'a', '2026-12-04T23:00:00Z');
+  assert.deepStrictEqual([h.days.length, h.up, h.count, h.paused], [30, 1, 3, false]);
+  assert.strictEqual(h.changes.length, 0);
+  daily['2026-12-05'] = { a: 'down' };
+  assert.ok(routes.trend(daily, 'a', '2026-12-05').paused);
+  daily['2026-12-06'] = { a: 'up' };
+  const recovered = routes.trend(daily, 'a', '2026-12-06');
+  assert.ok(!recovered.paused);
+  assert.strictEqual(recovered.changes[0].date, '2026-12-06');
+});
+
+test('有时间戳的反馈半衰期为 7 天，30 天到期，同平台优先', () => {
+  const now = Date.now();
+  const score = (days, platform) =>
+    routes.feedback(
+      [{ id: 'a', at: now - days * routes.DAY, platform: 'P', kind: 'ok' }],
+      'a',
+      platform,
+      now
+    ).score;
+  assert.strictEqual(score(0, 'Q'), 2 / 3);
+  assert.strictEqual(score(7, 'Q'), 1.5 / 2.5);
+  assert.strictEqual(score(30, 'P'), 0.5);
+  assert.ok(score(0, 'P') > score(0, 'Q'));
+});
+
+test('跳过已试、暂停和无效线路，尽量选择不同上游', () => {
+  const rows = [
+    row('a'),
+    row('b', { family: 'a' }),
+    row('c', { paused: true }),
+    row('d', { valid: false }),
+    row('e'),
+  ];
+  assert.deepStrictEqual(
+    routes.rank(rows, ['a']).map((r) => r.id),
+    ['e', 'b']
+  );
+  assert.deepStrictEqual(routes.rank(rows, ['a', 'b', 'e']), []);
+});
+
+test('本机延迟可打破平局，近期失败优先避开', () => {
+  const rows = [row('a', { localMs: 600 }), row('b', { localMs: 100 }), row('c', { state: 'down' })];
+  assert.strictEqual(routes.rank(rows)[0].id, 'b');
+  rows[1].recent = true;
+  assert.strictEqual(routes.rank(rows)[0].id, 'a');
+});
+
+test('首条确认占比包含未确认请求，耗时与换线次数只算已确认会话', () => {
+  const result = routes.metrics([
+    {},
+    { ms: 2000, attempt: 1, switches: 0 },
+    { ms: 4000, attempt: 4, switches: 2 },
+  ]);
+  assert.deepStrictEqual(result, { total: 3, first: 1, confirmed: 2, elapsed: 3000, switches: 1 });
+  assert.strictEqual(routes.metrics([]).elapsed, null);
 });

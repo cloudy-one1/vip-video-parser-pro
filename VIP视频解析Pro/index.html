@@ -38,7 +38,7 @@
         <div class="hero">
           <div class="kicker"><i></i> PRIVATE CINEMA</div>
           <h1>今晚，想看什么<span>？</span></h1>
-          <p>搜片名，或粘贴视频链接直接播放</p>
+          <p>粘贴播放页智能选线，或输入片名搜索</p>
           <form id="searchForm" class="search">
             <svg viewBox="0 0 24 24">
               <circle cx="10.5" cy="10.5" r="7.5" />
@@ -62,16 +62,22 @@
           </form>
           <div class="hero-tools">
             <button id="parseModeBtn" aria-controls="parseSection">解析线路</button>
-            <span id="statusSummary" hidden></span>
+            <button id="healthBtn" aria-haspopup="dialog">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12h5l4-9 4 18 4-9h5" /></svg>线路健康
+              <span id="statusSummary" hidden></span>
+            </button>
             <button id="localBtn">
               <svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v12H3z" /></svg>本地视频
             </button>
             <input id="localFile" type="file" accept="video/*" hidden />
           </div>
+          <div id="recommendation" class="recommend" hidden>
+            <span id="recText" role="status"></span><button id="pickLineBtn">更换</button>
+          </div>
         </div>
         <section id="parseSection" hidden>
           <div class="lines-row">
-            <span class="lines-label">线路</span>
+            <button id="smartBtn">智能推荐</button>
             <div id="lineList" class="line-list" role="group" aria-label="解析线路"></div>
             <button
               id="checkBtn"
@@ -82,7 +88,7 @@
               体检
             </button>
             <button id="manageBtn" class="btn ghost small" type="button">管理线路</button>
-            <p class="hint">圆点表示站点可达性，实际能否播放请以画面为准。</p>
+            <p class="hint">圆点显示入口状态。手动选择优先于推荐，仅对下一次解析生效。</p>
           </div>
           <!-- 线路管理面板 -->
           <div id="linePanel" class="line-panel" hidden>
@@ -160,6 +166,16 @@
             <button id="reloadBtn">重新加载</button><button id="newTabBtn">新窗口</button>
           </div>
         </div>
+        <div id="routePanel" hidden>
+          <div class="row">
+            <strong id="routeTitle" role="status"></strong>
+            <div class="actions">
+              <button id="prevLineBtn">上一条</button><button id="stopLineBtn">停止尝试</button>
+            </div>
+          </div>
+          <ol id="routeTrail"></ol>
+          <div id="routeNote" class="hint"></div>
+        </div>
         <p id="playTip" class="hint"></p>
       </section>
       <section class="shelf">
@@ -188,8 +204,51 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.0</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.1</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
+    <dialog id="report" aria-labelledby="reportTitle">
+      <div class="row">
+        <h2 id="reportTitle">遇到了什么问题？</h2>
+        <button data-close>取消</button>
+      </div>
+      <p>选择后记录在本机，并尝试下一条推荐线路。</p>
+      <div class="actions">
+        <button data-issue="black">黑屏</button><button data-issue="error">加载失败</button>
+        <button data-issue="stall">播放卡顿</button><button data-issue="ads">广告过多</button>
+        <button data-issue="wrong">内容不符</button>
+      </div>
+    </dialog>
+    <dialog id="health" aria-labelledby="healthTitle">
+      <div class="row">
+        <h2 id="healthTitle">线路健康中心</h2>
+        <button data-close>关闭</button>
+      </div>
+      <div class="row">
+        <div class="hint" id="healthTime"></div>
+        <button id="probeBtn">本机体检</button>
+      </div>
+      <div id="healthMetrics"></div>
+      <div id="healthSample" class="hint"></div>
+      <div class="health-grid health-head">
+        <span>线路 / 当前状态</span><span>近 30 天 · 左早右晚</span><span>7 日可达</span
+        ><span>本机响应</span><span>本机确认</span>
+      </div>
+      <div id="healthRows"></div>
+      <div class="legend">
+        <span>可达</span><span>受限</span><span>未连通</span><span>缺测</span> · 点线路查看详情
+      </div>
+      <p class="hint">
+        入口体检不验证播放。近 7 天只统计有记录的日期，连续 3 天未连通暂停推荐。手动指定仍可用。
+      </p>
+      <details>
+        <summary>本机统计说明与清理</summary>
+        <p>
+          近 30 天最多保存 200 次解析和 500
+          条反馈，不保存影片地址。首条确认占比以发起的解析为分母，耗时与换线次数只统计首次确认能播的会话，包含手动操作时间。各线路的确认数以明确反馈和超时总数为分母。
+        </p>
+        <button id="resetReports">清除本机线路记录</button>
+      </details>
+    </dialog>
     <dialog id="settings">
       <div class="row">
         <h2>设置与数据</h2>
@@ -212,6 +271,7 @@
     </dialog>
     <dialog id="risk">
       <h2>即将打开第三方解析页</h2>
+      <p id="riskLine"></p>
       <p>
         链接会提交给所选线路。开启自动换线时，超时后可能提交给其他线路。请勿提交含私人凭据的链接，也不要点击广告或输入账号信息。
       </p>
@@ -236,6 +296,8 @@
     <div id="toastBox" role="status"></div>
     <script src="js/config.js"></script>
     <script src="js/lib/core.js"></script>
+    <script src="js/lib/routes.js"></script>
+    <script src="js/lines-status.js"></script>
     <script src="js/lib/library.js"></script>
     <script src="js/lib/catalog.js"></script>
     <script src="js/vendor/qr.js"></script>

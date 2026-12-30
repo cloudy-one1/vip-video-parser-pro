@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -375,6 +375,19 @@ def write_trend_svg(path: Path, history) -> bool:
     return True
 
 
+def daily_health(snapshot, previous=None):
+    """Keep one observation per UTC day. Missing checks are never counted as failures."""
+    today = datetime.fromisoformat(snapshot["checkedAt"].replace("Z", "+00:00")).astimezone(timezone.utc).date()
+    history = previous.get("daily", {}) if isinstance(previous, dict) else {}
+    keys = [(today - timedelta(days=i)).isoformat() for i in reversed(range(30))]
+    daily = {k: history[k] for k in keys if isinstance(history, dict) and isinstance(history.get(k), dict)}
+    daily[keys[-1]] = {
+        lid: result["status"] for lid, result in snapshot["lines"].items()
+        if result.get("status") in ("up", "blocked", "down")
+    }
+    return daily
+
+
 def main():
     ap = argparse.ArgumentParser(description="VIP 视频解析 Pro 线路体检(Scrapling)")
     ap.add_argument("--lines", help="自定义线路 JSON 文件(缺省读 js/config.js)")
@@ -416,6 +429,11 @@ def main():
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    try:
+        previous = json.loads((out / "lines-status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    snapshot["daily"] = daily_health(snapshot, previous)
     (out / "lines-status.json").write_text(
         json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
     )
