@@ -1,14 +1,14 @@
 {
-  "checkedAt": "2026-12-31T08:12:20+08:00",
+  "checkedAt": "2026-12-31T07:49:34+00:00",
   "tool": "line_checker/1.3",
   "lines": {
-    "aibox": {
-      "homepage": "https://aibox.eu.org/",
+    "maccms": {
+      "homepage": "https://free.maccms.xyz/",
       "status": "up",
       "code": 200,
-      "ms": 1706,
-      "title": "臻享视听",
-      "finalUrl": "https://aibox.eu.org/",
+      "ms": 261,
+      "title": "麒麟视频播放器",
+      "finalUrl": "https://free.maccms.xyz/",
       "note": "",
       "via": "http"
     },
@@ -16,39 +16,9 @@
       "homepage": "https://www.8090g.cn/",
       "status": "up",
       "code": 200,
-      "ms": 1704,
-      "title": "",
+      "ms": 283,
+      "title": "��ѵ��޹�����!��-�����ڲ�ѧϰ����ʹ�ã�������ȥ���⹫��ʹ�ã���ɵ�һ�����α�վ�Ų�����������������㣬���ǻ�ɾ����",
       "finalUrl": "https://www.8090g.cn/",
-      "note": "",
-      "via": "http"
-    },
-    "maccms": {
-      "homepage": "https://free.maccms.xyz/",
-      "status": "up",
-      "code": 200,
-      "ms": 1792,
-      "title": "麒麟视频播放器",
-      "finalUrl": "https://free.maccms.xyz/",
-      "note": "",
-      "via": "http"
-    },
-    "yemu": {
-      "homepage": "https://www.yemu.xyz/",
-      "status": "up",
-      "code": 200,
-      "ms": 1825,
-      "title": "十八码 - 苹果CMS模板插件与WEB播放器整合使用经验交流社区",
-      "finalUrl": "https://www.yemu.xyz/",
-      "note": "",
-      "via": "http"
-    },
-    "lxyy": {
-      "homepage": "https://jx.lxyy.club/",
-      "status": "up",
-      "code": 200,
-      "ms": 1868,
-      "title": "Lx解析播放器",
-      "finalUrl": "https://jx.lxyy.club/index.php?url=",
       "note": "",
       "via": "http"
     },
@@ -56,29 +26,59 @@
       "homepage": "https://jiexi.789jiexi.com/",
       "status": "up",
       "code": 200,
-      "ms": 2141,
+      "ms": 285,
       "title": "",
       "finalUrl": "https://jiexi.789jiexi.com/",
       "note": "",
+      "via": "http"
+    },
+    "aibox": {
+      "homepage": "https://aibox.eu.org/",
+      "status": "up",
+      "code": 200,
+      "ms": 464,
+      "title": "è»äº«è§å¬",
+      "finalUrl": "https://aibox.eu.org/",
+      "note": "",
+      "via": "http"
+    },
+    "yemu": {
+      "homepage": "https://www.yemu.xyz/",
+      "status": "up",
+      "code": 200,
+      "ms": 872,
+      "title": "十八码 - 苹果CMS模板插件与WEB播放器整合使用经验交流社区",
+      "finalUrl": "https://www.yemu.xyz/",
+      "note": "",
+      "via": "http"
+    },
+    "txnp": {
+      "homepage": "https://bfq.txnp.cn/",
+      "status": "down",
+      "code": null,
+      "ms": 949,
+      "title": "",
+      "finalUrl": "https://bfq.txnp.cn/",
+      "note": "连接失败(超时/DNS/拒连)",
       "via": "http"
     },
     "im1907": {
       "homepage": "https://im1907.top/",
       "status": "up",
       "code": 200,
-      "ms": 2241,
-      "title": "M1907 云加速播放器 - 演示版",
+      "ms": 967,
+      "title": "M1907 äºå éæ­æ¾å¨ - æ¼ç¤ºç",
       "finalUrl": "https://im1907.top/",
       "note": "",
       "via": "http"
     },
-    "txnp": {
-      "homepage": "https://bfq.txnp.cn/",
+    "lxyy": {
+      "homepage": "https://jx.lxyy.club/",
       "status": "up",
       "code": 200,
-      "ms": 2389,
-      "title": "弹幕播放器",
-      "finalUrl": "https://art.txnp.cn/",
+      "ms": 998,
+      "title": "Lx解析播放器",
+      "finalUrl": "https://jx.lxyy.club/index.php?url=",
       "note": "",
       "via": "http"
     }
@@ -421,15 +421,14 @@
       "lxyy": "up"
     },
     "2026-12-31": {
-      "aibox": "up",
-      "8090g": "up",
       "maccms": "up",
-      "yemu": "up",
-      "lxyy": "up",
+      "8090g": "up",
       "jx789": "up",
+      "aibox": "up",
+      "yemu": "up",
+      "txnp": "down",
       "im1907": "up",
-      "txnp": "up"
+      "lxyy": "up"
     }
-  },
-  "source": "local-http"
+  }
 }
