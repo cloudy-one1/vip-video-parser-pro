@@ -56,7 +56,7 @@
     }
 
     // Keep only known outcomes. Neutral loads, aborted requests and skipped lines are not votes.
-    function feedback(events, id, platform, now) {
+    function feedback(events, id, platform, now, runs = []) {
       let positive = 0,
         total = 0,
         ok = 0,
@@ -78,7 +78,22 @@
         count++;
       }
       // One win and one loss as prior so a single old vote cannot dominate.
-      return { ok, count, matched, timeouts, score: (positive + 1) / (total + 2) };
+      // Give repeated buffering on the same platform a small, short-lived
+      // influence. Never turn a network stall into a negative user vote.
+      const affected = runs.filter(
+        (r) =>
+          platform &&
+          r.platform === platform &&
+          now >= r.at &&
+          now - r.at < 7 * DAY &&
+          Array.isArray(r.stalledLines) &&
+          r.stalledLines.includes(id)
+      );
+      const penalty = Math.min(
+        0.15,
+        affected.reduce((n, r) => n + 0.06 * 2 ** (-(now - r.at) / (2 * DAY)), 0)
+      );
+      return { ok, count, matched, timeouts, score: Math.max(0, (positive + 1) / (total + 2) - penalty) };
     }
 
     function rank(rows, tried = [], previous) {
@@ -87,7 +102,8 @@
       return rows
         .filter((r) => !seen.has(r.id) && !r.paused && r.valid)
         .map((r) => {
-          const localSpeed = r.state === 'up' && r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
+          const localSpeed =
+            r.state === 'up' && r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
           const health = { up: 0.12, unknown: 0, blocked: -0.2, down: -0.35 }[r.state] || 0;
           const score = r.feedback.score + health + localSpeed + (r.id === previous ? 0.04 : 0);
           return {
@@ -120,6 +136,18 @@
     function automatic(rows) {
       return rows.find((r) => !r.weak && !r.recent);
     }
-    return { trend, feedback, rank, metrics, DAY, health, fresh, automatic };
+    function coverage(rows, events) {
+      const candidates = rank(rows).filter((r) => !r.weak && !r.recent);
+      const latest = new Map();
+      for (const event of events)
+        if (!latest.has(event.id) || latest.get(event.id).at <= event.at) latest.set(event.id, event);
+      const count = (list) => new Set(list.map((r) => r.family)).size;
+      return {
+        candidates: candidates.length,
+        groups: count(candidates),
+        confirmed: count(candidates.filter((r) => latest.get(r.id)?.kind === 'ok')),
+      };
+    }
+    return { trend, feedback, rank, metrics, DAY, health, fresh, automatic, coverage };
   })()
 );

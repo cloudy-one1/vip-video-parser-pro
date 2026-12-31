@@ -27,6 +27,10 @@ clip = subprocess.check_output(
         "6",
         "-c:v",
         "libvpx",
+        "-g",
+        "15",
+        "-cluster_time_limit",
+        "1000",
         "-an",
         "-f",
         "webm",
@@ -183,11 +187,94 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     p.close()
     p, t = run(ctx, video, trial=True)
     frames_seen(p)
-    p.wait_for_timeout(15100)
+    media = p.frame_locator("#player").locator("video")
+    media.evaluate("v=>v.pause()")
+    p.wait_for_timeout(7100)
+    assert not log(p)["runs"][0].get("stalls") and "监测暂停" in p.inner_text(
+        "#playStatus"
+    )
+    media.evaluate("v=>v.play()")
+    frames_seen(p)
+    p.wait_for_timeout(6500)
     assert len(frames) == 1 and not log(p)["events"]
+    p.click("#goodLineBtn")
+    assert p.is_enabled("#badLineBtn") and p.is_visible("#blackSwitch")
+    t = monotonic()
+    media.evaluate("v=>{v.src='data:video/webm;base64,QUJD';v.load()}")
+    frames_seen(p)
+    result = log(p)
+    assert len(frames) == 2 and [e["kind"] for e in result["events"]] == [
+        "ok",
+        "mediaError",
+    ]
+    r = result["runs"][0]
+    assert r["interrupted"] == r["recovered"] == 1 and r["watchMs"] > 4000
+    print(
+        "Confirmed playback interrupted to new frames",
+        round(monotonic() - t, 2),
+        "s",
+        r,
+    )
+    p.click("#closePlayerBtn")
+    p.click("#healthBtn")
+    assert "1/1" in p.inner_text("#qualitySample")
+    p.close()
+    p, t = run(ctx, video, auto=False)
+    frames_seen(p)
+    p.frame_locator("#player").locator("video").evaluate(
+        "v=>{v.src='data:video/webm;base64,QUJD';v.load()}"
+    )
+    p.wait_for_function(
+        "document.querySelector('#playStatus').textContent.includes('播放器报错')"
+    )
+    assert len(frames) == 1 and log(p)["runs"][0]["interrupted"] == 1
+    assert not log(p)["runs"][0].get("recovered")
     print(
         "Video frame signal prevented timed switching without claiming manual success"
     )
+    p.close()
+    # Hold the second part of a real MediaSource buffer, then supply it again.
+    split = clip.find(b"\x1f\x43\xb6\x75", len(clip) // 2)
+    assert split > 0
+    mse = """<video muted autoplay style="width:100vw;height:100vh"></video><script>
+    const m=new MediaSource(),v=document.querySelector('video');
+    v.src=URL.createObjectURL(m);
+    const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+    m.onsourceopen=()=>{
+      const buf=m.addSourceBuffer('video/webm;codecs="vp8"');
+      buf.appendBuffer(bytes('PART_A'));
+      window.refill=()=>buf.appendBuffer(bytes('PART_B'));
+    };</script>""".replace("PART_A", base64.b64encode(clip[:split]).decode()).replace(
+        "PART_B", base64.b64encode(clip[split:]).decode()
+    )
+    p, t = run(ctx, mse)
+    frames_seen(p)
+    p.wait_for_function(
+        "document.querySelector('#playStatus').textContent.includes('停滞')",
+        timeout=12000,
+    )
+    assert len(frames) == 1 and log(p)["runs"][0]["stalls"] == 1
+    p.frame_locator("#player").locator("video").evaluate("()=>window.refill()")
+    frames_seen(p)
+    assert (
+        len(frames) == 1
+        and not log(p)["events"]
+        and log(p)["runs"][0]["stallMs"] >= 5000
+    )
+    print("Real MediaSource starvation and same-line recovery", log(p)["runs"][0])
+    p.close()
+    p, t = run(ctx, mse)
+    frames_seen(p)
+    assert not p.is_checked("#stallMode")
+    p.check("#stallMode")
+    p.click("#goodLineBtn")
+    p.wait_for_function(
+        "document.querySelectorAll('#routeTrail li').length===2", timeout=32000
+    )
+    frames_seen(p)
+    assert len(frames) == 2 and [e["kind"] for e in log(p)["events"]] == ["ok", "stuck"]
+    assert log(p)["runs"][0]["recovered"] == 1 and log(p)["runs"][0]["stallMs"] >= 20000
+    print("Opt-in persistent stall fallback", log(p)["runs"][0])
     p.close()
     p, t = run(ctx, broken, auto=False)
     p.wait_for_function(

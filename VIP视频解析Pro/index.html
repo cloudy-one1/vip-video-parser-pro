@@ -165,6 +165,10 @@
               <label id="trialOption"
                 ><input id="trialMode" type="checkbox" /> 限时试播 · 15 秒无信号且未确认时换线</label
               >
+              <label id="stallOption" hidden
+                ><input id="stallMode" type="checkbox" /> 本次连续卡顿 20
+                秒后自动换线（跨站进度会丢失）</label
+              >
             </div>
             <button id="blackSwitch">黑屏，换一条</button>
           </div>
@@ -205,7 +209,7 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.3</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.4</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="row">
@@ -235,7 +239,9 @@
           <option value="">全部平台</option>
         </select>
       </div>
+      <div class="hint" id="coverage"></div>
       <div class="hint" id="mediaSample"></div>
+      <div class="hint" id="qualitySample"></div>
       <div class="health-grid health-head">
         <span>线路 / 当前状态</span><span>近 30 天 · 左早右晚</span><span>7 日可达</span
         ><span>本机响应</span><span>手动确认</span>
@@ -369,7 +375,8 @@
         链接会提交给所选线路。开启自动换线时，链接可能提交给其他线路。请勿提交含私人凭据的链接，也不要点击广告或输入账号信息。
       </p>
       <label
-        ><input type="checkbox" id="allowSwitch" /> 页面超时或播放器明确报错时自动换线（最多 3 次）</label
+        ><input type="checkbox" id="allowSwitch" /> 超时或播放器明确报错时自动换线，含播放中断（最多 3
+        次，跨站进度会丢失）</label
       >
       <label><input id="allowTrial" type="checkbox" disabled /> 本次限时试播</label>
       <p class="hint">

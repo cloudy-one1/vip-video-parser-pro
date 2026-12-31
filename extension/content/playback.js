@@ -16,7 +16,13 @@
     )
       return;
     started = true;
-    const send = (status) => parent.postMessage({ type: 'vvpro:status:1', id: data.id, status }, app);
+    let state, sentAt;
+    const send = (status) => {
+      if (state === status && (status === 'inactive' || performance.now() - sentAt < 5000)) return;
+      sentAt = performance.now();
+      state = status;
+      parent.postMessage({ type: 'vvpro:status:1', id: data.id, status }, app);
+    };
     send('ready');
     // Observe only one clearly visible, large video. Nested frames, small banners,
     // and pages with no video stay unknown. A frame is not proof of content identity.
@@ -24,10 +30,11 @@
       previous,
       failureSince,
       moving = 0;
-    const start = performance.now();
+    let lastProgress,
+      tracked = false;
     const timer = setInterval(() => {
       const now = performance.now();
-      if (now - start > 90000) return clearInterval(timer);
+
       const visible = [...document.querySelectorAll('video')].filter((v) => {
         const box = v.getBoundingClientRect(),
           style = getComputedStyle(v);
@@ -43,6 +50,8 @@
       });
       const v = visible.length === 1 ? visible[0] : null;
       if (v !== current || document.hidden) {
+        if (tracked) send('inactive');
+        tracked = false;
         current = v;
         previous = null;
         moving = 0;
@@ -60,18 +69,21 @@
       failureSince = null;
       const quality = v.getVideoPlaybackQuality?.();
       const rendered = quality && quality.totalVideoFrames - quality.droppedVideoFrames;
-      if (v.paused || v.seeking || v.readyState < 2 || !v.videoWidth || !Number.isFinite(rendered)) {
+      if (v.paused || v.ended || v.seeking || !Number.isFinite(rendered)) {
+        if (tracked) send('inactive');
+        lastProgress = now;
         previous = null;
         moving = 0;
         return;
       }
-      if (previous && v.currentTime > previous.time && rendered > previous.frames) moving++;
-      else moving = 0;
+      const advanced = previous && v.currentTime > previous.time && rendered > previous.frames;
+      moving = advanced && v.readyState >= 2 && v.videoWidth ? moving + 1 : 0;
+      if (advanced) lastProgress = now;
       previous = { time: v.currentTime, frames: rendered };
       if (moving >= 4) {
-        clearInterval(timer);
+        tracked = true;
         send('frames');
-      }
+      } else if (['frames', 'stalled'].includes(state) && now - lastProgress >= 5000) send('stalled');
     }, 350);
     window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
   });

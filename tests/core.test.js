@@ -217,8 +217,12 @@ test('缺测不计入可达率，也不构成连续三次失败', () => {
 test('有时间戳的反馈半衰期为 7 天，30 天到期，同平台优先', () => {
   const now = Date.now();
   const score = (days, platform) =>
-    routes.feedback([{ id: 'a', at: now - days * routes.DAY, platform: 'P', kind: 'ok' }], 'a', platform, now)
-      .score;
+    routes.feedback(
+      [{ id: 'a', at: now - days * routes.DAY, platform: 'P', kind: 'ok' }],
+      'a',
+      platform,
+      now
+    ).score;
   assert.strictEqual(score(0, 'Q'), 2 / 3);
   assert.strictEqual(score(7, 'Q'), 1.5 / 2.5);
   assert.strictEqual(score(30, 'P'), 0.5);
@@ -379,4 +383,30 @@ test('超时自动换线不选近期失败、被拦和失效的入口，手动�
 test('本机收到未知状态的快速响应不构成速度加分', () => {
   const rows = [row('a', { state: 'unknown' }), row('b', { state: 'unknown', localMs: 10 })];
   assert.strictEqual(routes.rank(rows)[0].id, 'a');
+});
+
+test('线路覆盖按上游去重，排除近期失败和已失效的确认', () => {
+  const row = (id, family, attrs = {}) => ({ id, family, valid: true, feedback: { score: 0.5 }, ...attrs });
+  const rows = [
+    row('a', 'shared'),
+    row('b', 'shared'),
+    row('c', 'c'),
+    row('d', 'd', { recent: true }),
+    row('e', 'e', { state: 'down' }),
+    row('f', 'f', { paused: true }),
+  ];
+  const events = rows.map(({ id }) => ({ id, at: 1, kind: 'ok' }));
+  events.push({ id: 'c', at: 2, kind: 'mediaError' });
+  assert.deepStrictEqual(routes.coverage(rows, events), { candidates: 3, groups: 2, confirmed: 1 });
+  assert.strictEqual(routes.coverage(rows, []).confirmed, 0);
+});
+
+test('长卡顿短期影响同平台排序，保留用户反馈计数', () => {
+  const now = Date.now();
+  const runs = [{ at: now, platform: 'P', stalledLines: ['a'] }];
+  const rate = (platform, days) => routes.feedback([], 'a', platform, now + days * routes.DAY, runs);
+  assert.strictEqual(rate('P', 0).count, 0);
+  assert.ok(rate('P', 0).score < rate('P', 2).score);
+  assert.strictEqual(rate('Q', 0).score, 0.5);
+  assert.strictEqual(rate('P', 7).score, 0.5);
 });

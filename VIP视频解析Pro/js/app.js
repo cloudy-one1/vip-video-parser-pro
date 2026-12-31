@@ -517,7 +517,7 @@
   }
 
   let explicitLine = false;
-  function selectLine(id) {
+  function selectLine(id, automatic = false) {
     explicitLine = !session?.lineId;
     if (activeLineId === id) {
       renderLines();
@@ -532,7 +532,7 @@
     else if (st.status === 'blocked') toast('提醒：该线路可能被人机验证拦截', 'error');
     else toast('已切换线路：' + line.name);
     // 播放器开着时，自动用新线路重载当前视频，方便换线重试
-    if (currentUrl && session?.lineId) play(currentUrl, { skipHistory: true });
+    if (currentUrl && session?.lineId) play(currentUrl, { skipHistory: true, automatic });
   }
 
   /* ---------- 智能换线 ---------- */
@@ -600,6 +600,7 @@
     loading: '加载中',
     loaded: '待确认',
     mediaError: '播放器报错',
+    stuck: '持续卡顿',
     unverified: '未确认，已换线',
     timeout: '超时',
     preflight: '网关预检未连通',
@@ -653,10 +654,12 @@
         history,
         paused,
         localMs,
-        family: original ? familyOf(line) : originOf(line.prefix),
+        family: original
+          ? familyOf(window.DEFAULT_LINES.find((d) => d.id === line.id))
+          : originOf(line.prefix),
         valid: lib.valid(line.prefix) && !prefixPointsAtSelf(line.prefix),
         recent: recentlyFailed(line.id),
-        feedback: engine.feedback(log.events, line.id, platform, now),
+        feedback: engine.feedback(log.events, line.id, platform, now, log.runs),
       };
     });
   }
@@ -699,6 +702,18 @@
     const runs = log.runs.filter(matching),
       events = log.events.filter(matching);
     const m = engine.metrics(runs);
+    const availability = engine.coverage(rows, events);
+    $('#coverage').textContent =
+      '可推荐 ' +
+      availability.candidates +
+      ' 条 · 按配置分 ' +
+      availability.groups +
+      ' 组 · 最近一次反馈为能播的候选 ' +
+      availability.confirmed +
+      ' 组' +
+      (availability.confirmed < 2
+        ? '。建议验证至少两组不同上游，必要时在设置中补充可信线路。'
+        : '。分组仅供参考。');
     const signals = runs.filter((r) => Number.isFinite(r.frameMs));
     $('#mediaSample').textContent =
       '收到画面推进信号 ' +
@@ -706,6 +721,22 @@
       ' 次 · 播放器报错 ' +
       events.filter((e) => e.kind === 'mediaError').length +
       ' 次 · 无信号不代表播放失败';
+    const sum = (key) => runs.reduce((n, r) => n + (Number.isFinite(r[key]) ? r[key] : 0), 0);
+    const watch = sum('watchMs'),
+      stall = sum('stallMs'),
+      errors = sum('interrupted');
+    const delay = signals.length ? (sum('frameMs') / signals.length / 1000).toFixed(1) + ' 秒' : '—';
+    $('#qualitySample').textContent =
+      '平均首次画面信号 ' +
+      delay +
+      ' · 监测播放 ' +
+      Math.round(watch / 1000) +
+      ' 秒 · 长卡顿 ' +
+      sum('stalls') +
+      ' 次，占监测时间 ' +
+      (watch + stall ? ((100 * stall) / (watch + stall)).toFixed(1) + '%' : '—') +
+      ' · 中断后自动换线恢复画面 ' +
+      (errors ? sum('recovered') + '/' + errors + ' 次' : '—');
     $('#healthSample').textContent =
       '本机近 30 天 · 发起 ' + m.total + ' 次，确认能播 ' + m.confirmed + ' 次';
     const cards = [
@@ -788,7 +819,9 @@
             'div',
             '收到画面推进信号 · ' +
               signals.filter((s) => s.frameLine === r.id).length +
-              ' 次（按每次解析首条回传计）'
+              ' 次（按每次解析首条回传计） · 出现长卡顿的解析 ' +
+              runs.filter((x) => Array.isArray(x.stalledLines) && x.stalledLines.includes(r.id)).length +
+              ' 次'
           ),
           el(
             'div',
@@ -849,6 +882,32 @@
     );
   }
 
+  // Count only observed intervals. A missing heartbeat cannot extend a session indefinitely.
+  function trackSignal(s, signal) {
+    if (!s?.run) return;
+    const r = s.run.record,
+      now = performance.now();
+    if (s.signal === 'frames' || s.signal === 'stalled') {
+      const key = s.signal === 'frames' ? 'watchMs' : 'stallMs';
+      r[key] = (r[key] || 0) + Math.round(Math.min(6500, now - s.observedAt));
+    }
+    if (signal === 'stalled' && s.signal !== signal) {
+      r.stalls = (r.stalls || 0) + 1;
+      r.stalledLines ??= [];
+      if (!r.stalledLines.includes(s.lineId)) r.stalledLines.push(s.lineId);
+      // Include the detection window in the stall, not in playback.
+      const lag = Math.min(5000, r.watchMs || 0);
+      r.watchMs -= lag;
+      r.stallMs = (r.stallMs || 0) + lag;
+    }
+    if (signal === 'frames' && s.run.recovering) {
+      r.recovered = (r.recovered || 0) + 1;
+      s.run.recovering = false;
+    }
+    s.signal = signal;
+    s.observedAt = now;
+    saveLog();
+  }
   // One handshake per document. No URL, media position or title is sent.
   function watchPlayback(s, frame, target) {
     const origin = new URL(target).origin;
@@ -858,7 +917,7 @@
     const receive = (e) => {
       if (
         session !== s ||
-        s.attempt.kind !== 'loaded' ||
+        !['loaded', 'ok'].includes(s.attempt.kind) ||
         e.origin !== origin ||
         e.source !== frame.contentWindow ||
         e.data?.type !== 'vvpro:status:1' ||
@@ -866,25 +925,54 @@
       )
         return;
       const signal = e.data.status;
-      if (!['ready', 'frames', 'media-error'].includes(signal)) return;
+      if (!['ready', 'frames', 'media-error', 'stalled', 'inactive'].includes(signal)) return;
       if (signal === 'ready') {
         s.ready = true;
         renderTrial(s);
         return;
       }
-      clearWatch(s);
       if (signal === 'media-error') {
         if ($('#report').open) $('#report').close();
         finishAttempt(s, 'mediaError');
         return;
       }
+      if (signal !== 'frames' && !s.frames) return;
+      // Require fresh repeated observations. A silent frame or a suspended tab
+      // cannot trigger an automatic switch on its own.
+      const now = performance.now();
+      if (
+        signal !== 'stalled' ||
+        !autoSwitch ||
+        !s.run.stall ||
+        document.hidden ||
+        document.querySelector('dialog[open]') ||
+        (s.signal === 'stalled' && now - s.observedAt > 6500)
+      ) {
+        s.stallSince = null;
+      } else {
+        s.stallSince ??= now;
+        if (now - s.stallSince >= 15000 && s.run.automatic < AUTO_SWITCH_MAX && nextCandidate(s, true)) {
+          finishAttempt(s, 'stuck');
+          return;
+        }
+      }
+      const changed = s.signal !== signal;
+      trackSignal(s, signal);
+      if (!changed) return;
+      if (signal !== 'frames') {
+        $('#playStatus').textContent = signal === 'stalled' ? '画面停滞 · 等待恢复' : '画面监测暂停';
+        renderTrial(s);
+        return;
+      }
+      clearInterval(s.tick);
       s.frames = true;
       if (s.run.record.frameMs === undefined) {
         s.run.record.frameMs = Math.max(0, Date.now() - s.run.record.at);
         s.run.record.frameLine = s.lineId;
         saveLog();
       }
-      $('#playStatus').textContent = '播放器报告画面推进 · 内容待确认';
+      $('#playStatus').textContent =
+        s.attempt.kind === 'ok' ? '已确认能播' : '播放器报告画面推进 · 内容待确认';
       renderTrial(s);
     };
     window.addEventListener('message', receive);
@@ -892,7 +980,7 @@
     frame.contentWindow.postMessage({ type: 'vvpro:watch:1', id }, origin);
     s.seconds = 15;
     s.tick = setInterval(() => {
-      if (session !== s || s.attempt.kind !== 'loaded') return clearWatch(s);
+      if (session !== s || s.attempt.kind !== 'loaded' || s.frames) return clearInterval(s.tick);
       if (document.hidden || document.querySelector('dialog[open]')) return;
       if (!autoSwitch || !s.run.trial || s.run.automatic >= AUTO_SWITCH_MAX) return;
       s.seconds--;
@@ -914,6 +1002,7 @@
   function clearWatch(s) {
     clearTimeout(s.timer);
     clearInterval(s.tick);
+    if (s.signal) trackSignal(s, null);
     s.unwatch?.();
     s.unwatch = null;
   }
@@ -921,15 +1010,23 @@
     if (!s?.run || s !== session) return;
     const loaded = s.attempt.kind === 'loaded';
     const limit = s.run.automatic >= AUTO_SWITCH_MAX;
-    $('#blackSwitch').hidden = !loaded;
+    $('#blackSwitch').hidden = !loaded && s.attempt.kind !== 'ok';
     $('#trialOption').hidden = !loaded || s.frames || !autoSwitch || limit || s.seconds <= 0;
     $('#trialMode').checked = !!s.run.trial;
+    $('#stallOption').hidden = !s.frames || !autoSwitch || limit || !(loaded || s.attempt.kind === 'ok');
+    $('#stallMode').checked = !!s.run.stall;
     const text = $('#trialStatus');
     text.classList.toggle(
       'counting',
       Boolean(loaded && !s.frames && autoSwitch && s.run.trial && !limit && s.seconds > 0)
     );
-    if (!loaded) text.textContent = labels[s.attempt.kind];
+    if (s.signal === 'stalled')
+      text.textContent =
+        s.run.stall && autoSwitch && !limit && nextCandidate(s, true)
+          ? '画面已停滞，持续约 20 秒将自动换线。取消勾选可继续等待。'
+          : '画面已停滞至少 5 秒。可等待恢复或手动换线，跨站无法续播。';
+    else if (s.signal === 'inactive') text.textContent = '暂停、拖动、结束或页面不可见时不计卡顿。';
+    else if (!loaded) text.textContent = labels[s.attempt.kind];
     else if (s.frames) text.textContent = '检测到视频帧在推进，已停止计时。请核对是否为正片。';
     else if (autoSwitch && s.run.trial && !limit)
       text.textContent =
@@ -942,6 +1039,12 @@
         : '尚无播放信号。看到正片后请确认，黑屏可直接换线。';
   }
   $('#blackSwitch').onclick = () => finishAttempt(session, 'black');
+  $('#stallMode').onchange = (event) => {
+    if (!session?.run) return;
+    session.run.stall = autoSwitch && event.target.checked;
+    session.stallSince = null;
+    renderTrial(session);
+  };
   $('#trialMode').onchange = (e) => {
     const s = session;
     if (!s?.run || s.attempt.kind !== 'loaded') return;
@@ -966,9 +1069,9 @@
       ...attempts.map((a) => el('li', a.name + ' · ' + labels[a.kind], 'result-' + a.kind))
     );
     $('#prevLineBtn').disabled = !attempts.some((a) => a.id !== s.lineId);
-    $('#stopLineBtn').disabled = !['loading', 'loaded'].includes(s.attempt.kind);
+    $('#stopLineBtn').disabled = !['loading', 'loaded', 'ok'].includes(s.attempt.kind);
     $('#switchLineBtn').disabled = !next;
-    $('#badLineBtn').disabled = !['loaded', 'loading'].includes(s.attempt.kind);
+    $('#badLineBtn').disabled = !['loaded', 'loading', 'ok'].includes(s.attempt.kind);
     $('#goodLineBtn').disabled = s.attempt.kind !== 'loaded';
     $('#routeTrail').scrollTop = $('#routeTrail').scrollHeight;
     $('#routeNote').textContent = !next
@@ -986,7 +1089,8 @@
       return;
     }
     if (automatic === true) s.run.automatic++;
-    selectLine(next.id);
+    else s.run.recovering = false;
+    selectLine(next.id, automatic === true);
   }
   function stopAttempt(kind) {
     const s = session;
@@ -1000,14 +1104,20 @@
     $('#playStatus').textContent = labels[kind];
   }
   function finishAttempt(s, kind) {
-    if (session !== s || !s?.run || !['loading', 'loaded'].includes(s.attempt.kind)) return;
+    if (session !== s || !s?.run || !['loading', 'loaded', 'ok'].includes(s.attempt.kind)) return;
     const ok = kind === 'ok';
-    const autoFailure = kind === 'timeout' || kind === 'preflight' || kind === 'mediaError';
+    const autoFailure =
+      kind === 'timeout' || kind === 'preflight' || kind === 'mediaError' || kind === 'stuck';
+    if ((kind === 'mediaError' || kind === 'stuck') && (s.frames || s.attempt.kind === 'ok')) {
+      const r = s.run.record;
+      r.interrupted = (r.interrupted || 0) + 1;
+      s.run.recovering = autoSwitch && s.run.automatic < AUTO_SWITCH_MAX && !!nextCandidate(s, true);
+    }
     const at = Date.now(),
       platform = platformOf(currentUrl);
     if (ok) {
       if (s.attempt.kind !== 'loaded') return;
-      clearWatch(s);
+      clearInterval(s.tick);
       clearFail(s.lineId);
       s.attempt.kind = 'ok';
       $('#playStatus').textContent = '已确认能播';
@@ -1414,7 +1524,8 @@
     renderHistory();
   }
   function play(raw, opts = {}) {
-    if (opts.skipHistory && session) opts = { ...session.opts, ...opts, item: session.item };
+    if (opts.skipHistory && session)
+      opts = { ...session.opts, automatic: false, ...opts, item: session.item };
     const file = opts.file;
     const url = file ? '' : normalizeUrl(raw);
     if (!file && !lib.valid(url)) return toast('请输入有效的 HTTP 或 HTTPS 链接', 'error');
@@ -1471,6 +1582,7 @@
       saveLines();
       run = repeat || startRun(url);
       if (repeat) {
+        if (!opts.automatic) run.recovering = false;
         if (['loading', 'loaded'].includes(session.attempt.kind)) session.attempt.kind = 'skip';
         if (session.lineId !== line.id) run.switches++;
       }
@@ -1705,6 +1817,8 @@
     autoSwitch = !autoSwitch;
     if (session?.run) {
       session.run.trial = false;
+      session.run.stall = false;
+      session.stallSince = null;
       renderTrial(session);
     }
     LS.set(KEYS.autoSwitch, autoSwitch);

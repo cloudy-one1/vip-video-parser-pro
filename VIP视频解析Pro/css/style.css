@@ -1511,7 +1511,7 @@ footer span {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-#trialOption {
+:is(#trialOption, #stallOption) {
   display: block;
   margin-top: 5px;
   font-size: 13px;
@@ -1537,7 +1537,7 @@ footer span {
 }
 @media (max-width: 620px) {
   #trialStatus,
-  #trialOption {
+  :is(#trialOption, #stallOption) {
     font-size: 12px;
   }
   #blackSwitch {

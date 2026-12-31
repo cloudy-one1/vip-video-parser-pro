@@ -53,46 +53,130 @@ button:focus-visible,label:focus-within,select:focus-visible{outline:2px solid #
       clearTimeout(fade);
       if (!media.paused) fade = setTimeout(() => $('actions').classList.add('fade'), 2400);
     }
+    const remote = () => /^https?:\/\//i.test(src || '');
+    let retryTimer,
+      whenOnline,
+      retries = 0,
+      healthySince,
+      wantsPlay = true,
+      lastPosition = 0;
+    let lastProgress = performance.now(),
+      loading = false,
+      waiting = false;
+    function cancelTimers() {
+      clearTimeout(deadline);
+      clearTimeout(retryTimer);
+      if (whenOnline) window.removeEventListener('online', whenOnline);
+      whenOnline = null;
+      retryTimer = null;
+    }
     function fail(text) {
       if (failed) return;
       failed = true;
-      clearTimeout(deadline);
+      cancelTimers();
+      hls?.stopLoad();
+      media.pause();
       $('overlay').hidden = false;
       $('msg').textContent = text;
       $('retryBtn').hidden = false;
       notify('error', text);
     }
-    function load() {
-      hls?.destroy();
-      hls = null;
+    function armDeadline() {
       clearTimeout(deadline);
+      deadline = setTimeout(() => recover('加载超时，请检查网络或视频地址'), 20000);
+    }
+    function checkpoint() {
+      if (!loading && !media.seeking && Number.isFinite(media.duration) && media.currentTime > 0)
+        startAt = media.currentTime;
+    }
+    function recover(reason, decode = false) {
+      if (failed || retryTimer || media.ended) return;
+      checkpoint();
+      if (!remote() || retries >= 3) return fail(reason);
+      clearTimeout(deadline);
+      healthySince = null;
+      retries++;
+      const status = reason + ' · 正在恢复 ' + retries + '/3';
+      notify('waiting', status);
+      if (!$('overlay').hidden) $('msg').textContent = status;
+      else tip(status);
+      const attempt = () => {
+        retryTimer = null;
+        if (!navigator.onLine) {
+          notify('waiting', '网络已断开，联网后继续');
+          whenOnline = attempt;
+          window.addEventListener('online', attempt, { once: true });
+          retryTimer = -1;
+          return;
+        }
+        if (failed) return;
+        lastProgress = performance.now();
+        if (decode && hls && retries === 1) {
+          loading = true;
+          armDeadline();
+          hls.recoverMediaError();
+        } else load();
+      };
+      retryTimer = setTimeout(attempt, 1000 * 2 ** (retries - 1));
+    }
+    function bufferSettings() {
+      const net = navigator.connection;
+      const limited = net?.saveData || navigator.deviceMemory <= 2;
+      const weak = /2g|3g/.test(net?.effectiveType) || (net?.downlink > 0 && net.downlink < 4);
+      return {
+        maxBufferLength: limited ? 15 : weak ? 45 : 30,
+        maxMaxBufferLength: limited ? 25 : 60,
+        maxBufferSize: (limited ? 12 : 36) * 1000 * 1000,
+        backBufferLength: limited ? 10 : 30,
+        capLevelToPlayerSize: true,
+      };
+    }
+    function load() {
+      cancelTimers();
+      const old = hls;
+      hls = null;
+      old?.destroy();
+      loading = true;
+      waiting = false;
       failed = false;
+      lastProgress = performance.now();
       $('overlay').hidden = false;
       $('retryBtn').hidden = true;
-      $('msg').textContent = '正在加载视频…';
-      deadline = setTimeout(() => fail('加载超时，请检查网络或视频地址'), 20000);
+      $('msg').textContent = retries ? '正在恢复播放…' : '正在加载视频…';
+      armDeadline();
       const stream = /\.m3u8$/i.test(new URL(src).pathname);
-      if (stream && !media.canPlayType('application/vnd.apple.mpegurl')) {
+      // Some Chromium builds advertise only "maybe" for native HLS.
+      // Prefer MSE there so the buffer policy and HTTP errors are observable.
+      const nativeHls = media.canPlayType('application/vnd.apple.mpegurl');
+      if (
+        stream &&
+        (!nativeHls ||
+          (nativeHls === 'maybe' && !/Apple/.test(navigator.vendor) && window.Hls?.isSupported()))
+      ) {
         if (!window.Hls?.isSupported())
           return fail(
             location.href === 'about:srcdoc' ? '播放 HLS 请使用在线版或本地 HTTP 服务' : '浏览器不支持 HLS'
           );
-        hls = new Hls({ maxBufferLength: 30 });
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal)
-            fail(
-              data.type === Hls.ErrorTypes.NETWORK_ERROR
-                ? '流请求失败，请检查网络、跨域许可或链接有效期'
-                : '流解析或解码失败'
-            );
+        const instance = (hls = new Hls(bufferSettings()));
+        instance.on(Hls.Events.ERROR, (_event, data) => {
+          if (instance !== hls || !data.fatal || failed) return;
+          if ([401, 403, 404, 410].includes(data.response?.code))
+            return fail('流地址无效或无权访问，请检查地址');
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR)
+            recover('流请求失败，请检查网络、跨域许可或链接有效期');
+          else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) recover('流解码失败', true);
+          else fail('流解析或解码失败');
         });
-        hls.loadSource(src);
-        hls.attachMedia(media);
+        instance.loadSource(src);
+        instance.attachMedia(media);
       } else media.src = src;
     }
+    navigator.connection?.addEventListener('change', () => {
+      if (hls) Object.assign(hls.config, bufferSettings());
+    });
     media.onloadedmetadata = () => {
       if (failed) return;
-      if (startAt > 0 && startAt < media.duration - 1 && Number.isFinite(media.duration)) {
+      if (startAt > 0 && startAt < media.duration && Number.isFinite(media.duration)) {
         media.currentTime = startAt;
         tip('已恢复进度');
       }
@@ -100,44 +184,94 @@ button:focus-visible,label:focus-within,select:focus-visible{outline:2px solid #
     };
     media.onloadeddata = () => {
       if (failed) return;
+      loading = false;
       clearTimeout(deadline);
+      lastPosition = media.currentTime;
+      lastProgress = performance.now();
       $('overlay').hidden = true;
-      notify('ready', '画面已就绪');
-      media.play().catch(() => notify('paused', '点击画面播放'));
+      notify('ready', wantsPlay ? '画面已就绪' : '已暂停');
+      if (wantsPlay)
+        media.play().catch(() => {
+          if (!failed && !retryTimer) notify('paused', '点击画面播放');
+        });
+    };
+    media.onplay = () => {
+      wantsPlay = true;
+      lastProgress = performance.now();
     };
     media.onplaying = () => {
-      failed = false;
+      if (failed) return;
       clearTimeout(deadline);
       $('overlay').hidden = true;
+      waiting = false;
       notify('playing', '正在播放');
       showTools();
     };
     media.onwaiting = () => {
-      if (!failed) notify('waiting', '正在缓冲…');
+      waiting = true;
+      healthySince = null;
+      if (!failed && !retryTimer) notify('waiting', '正在缓冲…');
     };
     media.onpause = () => {
-      if (!media.ended && !failed && media.readyState >= 2) notify('position', '已暂停');
+      if (!loading && !media.error && !media.ended && !failed && media.paused) {
+        wantsPlay = false;
+        if (media.readyState >= 2) notify('position', '已暂停');
+      }
       showTools();
     };
-    media.onended = () => notify('ended', '播放结束');
-    media.onseeked = () => {
-      if (!failed && !media.ended && media.readyState >= 2)
-        notify('position', media.paused ? '已暂停' : '正在播放');
+    media.onended = () => {
+      cancelTimers();
+      notify('ended', '播放结束');
     };
-    media.ontimeupdate = () => {
-      if (!media.paused && !failed && !media.ended && Date.now() - lastSave > 2000) {
-        lastSave = Date.now();
-        notify('position');
+    media.onseeked = () => {
+      lastProgress = performance.now();
+      if (!failed && !media.ended && media.readyState >= 2) {
+        if (!loading) startAt = media.currentTime;
+        notify('position', media.paused ? '已暂停' : '正在播放');
       }
     };
-    media.onerror = () =>
-      fail(
-        ['加载失败', '播放已取消', '网络请求失败', '解码失败', '格式不支持或链接无效'][
-          media.error?.code || 0
-        ]
-      );
+    media.ontimeupdate = () => {
+      if (!media.paused && !failed && !loading && !media.ended && !media.seeking) {
+        const now = performance.now();
+        if (media.currentTime > lastPosition && !media.error) {
+          if (retryTimer && !waiting) cancelTimers();
+          lastProgress = now;
+          healthySince ??= now;
+          if (now - healthySince >= 20000) retries = 0;
+          checkpoint();
+        }
+        lastPosition = media.currentTime;
+        if (Date.now() - lastSave > 2000) {
+          lastSave = Date.now();
+          notify('position');
+        }
+      }
+    };
+    setInterval(() => {
+      const now = performance.now();
+      if (
+        loading ||
+        failed ||
+        media.ended ||
+        media.paused ||
+        media.seeking ||
+        (document.hidden && !document.pictureInPictureElement)
+      ) {
+        lastProgress = now;
+        healthySince = null;
+      } else if (remote() && now - lastProgress >= 10000) recover('缓冲超时');
+    }, 1000);
+    media.onerror = () => {
+      if (!media.error || failed) return;
+      const code = media.error.code;
+      const reason = ['加载失败', '播放已取消', '网络请求失败', '解码失败', '格式不支持或链接无效'][code];
+      if (code === 2 || code === 3 || (code === 4 && hls) || !navigator.onLine) recover(reason, code === 3);
+      else fail(reason);
+    };
     $('retryBtn').onclick = () => {
-      startAt = media.currentTime || startAt;
+      checkpoint();
+      retries = 0;
+      wantsPlay = true;
       load();
     };
     $('speed').onchange = (e) => {
