@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 1 * * *" # UTC 01:00 = 北京时间每天 09:00
   workflow_dispatch:
+    inputs:
+      long_test:
+        description: 逐站进行 10 分钟连续播放验收（默认每站 30 秒）
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,7 +22,9 @@ concurrency:
 jobs:
   samples:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 45
+    env:
+      PROFILE: ${{ inputs.long_test && '--long' || '' }}
     permissions:
       contents: read
     outputs:
@@ -33,20 +41,33 @@ jobs:
       - name: 准备独立的样片测试环境
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          python -m pip install playwright
+          python -m pip install playwright pillow
           python -m playwright install --with-deps chromium
       - id: yutu
         name: 玉兔 · 无声样片
         continue-on-error: true
-        run: python tests/hls_provider_probe.py yutujx.com
+        run: python tests/hls_provider_probe.py yutujx.com $PROFILE
       - id: xinlang
         name: 新浪解析 · 无声样片
         continue-on-error: true
-        run: python tests/hls_provider_probe.py www.xinlangjiexi.com
+        run: python tests/hls_provider_probe.py www.xinlangjiexi.com $PROFILE
       - id: jisu
         name: 极速解析 · 无声样片
         continue-on-error: true
-        run: python tests/hls_provider_probe.py jisuzyjx.com
+        run: python tests/hls_provider_probe.py jisuzyjx.com $PROFILE
+
+      - name: 汇总各站实播结论
+        if: always()
+        env:
+          YUTU: ${{ steps.yutu.outcome }}
+          XINLANG: ${{ steps.xinlang.outcome }}
+          JISU: ${{ steps.jisu.outcome }}
+        run: |
+          echo '### HLS 独立样片验收' >> "$GITHUB_STEP_SUMMARY"
+          for key in YUTU XINLANG JISU; do
+            echo "- $key · ${!key}" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${!key}" = failure ]; then echo "::warning::$key 样片未通过，详见步骤数据"; fi
+          done
 
   check:
     needs: samples

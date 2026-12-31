@@ -52,10 +52,64 @@
     }
     function identity(prefix) {
       try {
-        return new URL(prefix.endsWith('{url}') ? prefix.slice(0, -5) : prefix).href;
+        // Compare normalized endpoints without rewriting the submitted address.
+        const key = prefix.includes('{url}') ? prefix : prefix + '{url}';
+        const u = new URL(key);
+        u.hostname = u.hostname.replace(/\.$/, '');
+        u.searchParams.sort();
+        return u.href;
       } catch {
         return prefix;
       } // malformed legacy entries must remain editable
+    }
+    function metadata(upstream, platforms) {
+      const upstreamKey =
+        upstream === undefined || upstream === '' ? '' : required(upstream, 60, '上游标识').toLowerCase();
+      if (upstreamKey && !/^[a-z0-9][a-z0-9._-]*$/.test(upstreamKey))
+        throw Error('上游标识只支持字母、数字、点、短横线和下划线');
+      if (platforms === undefined) platforms = [];
+      if (!Array.isArray(platforms) || platforms.length > 20) throw Error('平台须为最多 20 项的数组');
+      return {
+        upstream: upstreamKey,
+        platforms: [...new Set(platforms.map((s) => required(s, 30, '平台')))].sort(),
+      };
+    }
+    // Host equality and declared upstream are both evidence for grouping.
+    // A feed cannot split one host by inventing many provider identifiers.
+    function families(lines, defaults = []) {
+      const roots = new Map();
+      const find = (key) => {
+        let root = key;
+        while (roots.has(root)) root = roots.get(root);
+        while (roots.has(key)) {
+          const parent = roots.get(key);
+          roots.set(key, root);
+          key = parent;
+        }
+        return root;
+      };
+      const host = (l) => {
+        try {
+          return 'host:' + new URL(l.prefix).hostname.replace(/\.$/, '');
+        } catch {
+          return 'bad:' + l.id;
+        }
+      };
+      const links = new Map();
+      for (const line of [...defaults, ...lines]) {
+        const h = host(line),
+          declared = defaults.includes(line) ? line.up : line.upstream;
+        if (!declared) continue;
+        const id = 'up:' + String(declared).toLowerCase();
+        const a = find(h),
+          b = find(id);
+        if (a !== b) roots.set(a, b);
+      }
+      for (const line of lines) links.set(line.id, find(host(line)));
+      return links;
+    }
+    function supports(line, platform) {
+      return !line.platforms?.length || line.platforms.includes(platform);
     }
     function parse(text, origin, remote) {
       if (typeof text !== 'string' || new TextEncoder().encode(text).length > MAX_BYTES)
@@ -87,6 +141,7 @@
           urls.add(canonical);
           return {
             key,
+            ...metadata(x.upstream, x.platforms),
             name: required(x.name, 60, '线路名'),
             prefix,
             group: x.group ? required(x.group, 30, '分组') : '',
@@ -152,14 +207,24 @@
         }
         const { key, ...values } = item;
         if (old) {
-          if (old.prefix === item.prefix && old.name === item.name && (old.group || '') === item.group)
+          const sameScope =
+            (old.upstream || '') === item.upstream &&
+            JSON.stringify(old.platforms || []) === JSON.stringify(item.platforms);
+          if (
+            sameScope &&
+            old.prefix === item.prefix &&
+            old.name === item.name &&
+            (old.group || '') === item.group
+          )
             continue;
           const next = {
             ...old,
             name: item.name,
             prefix: item.prefix,
             group: item.group,
-            trial: old.prefix !== item.prefix || !!old.trial,
+            upstream: item.upstream,
+            platforms: item.platforms,
+            trial: !sameScope || old.prefix !== item.prefix || !!old.trial,
           };
           lines[i] = next;
           report('update', old, next);
@@ -190,7 +255,9 @@
     function snapshot(state) {
       return {
         version: 1,
-        lines: state.lines.map(({ id, name, prefix, disabled, pinned, group }) => ({
+        lines: state.lines.map(({ id, name, prefix, disabled, pinned, group, upstream, platforms }) => ({
+          ...(upstream ? { upstream } : {}),
+          ...(platforms?.length ? { platforms } : {}),
           id,
           name,
           prefix,
@@ -200,6 +267,20 @@
         })),
       };
     }
-    return { MAX_BYTES, parse, address, identity, enabled, validate, plan, unsubscribe, remove, snapshot };
+    return {
+      MAX_BYTES,
+      parse,
+      address,
+      identity,
+      enabled,
+      validate,
+      plan,
+      unsubscribe,
+      remove,
+      snapshot,
+      families,
+      metadata,
+      supports,
+    };
   })()
 );

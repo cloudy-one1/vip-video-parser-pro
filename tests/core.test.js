@@ -505,3 +505,124 @@ test('样片连败暂停，缺测不连算，最新通过恢复', () => {
   assert.equal(status(), '样片未通过');
   assert.equal(routes.sampleStatus(samples, 'yutu', now + 2 * routes.DAY), '暂无样片记录');
 });
+
+test('同平台同一会话中断覆盖确认，未知、未确认与未测不计失败', () => {
+  const at = 100 * routes.DAY;
+  const ev = (runAt, kind, stable, platform = '腾讯视频') => ({
+    id: 'a',
+    platform,
+    at: at - 100 + runAt,
+    runAt,
+    kind,
+    stable,
+  });
+  const log = {
+    events: [
+      ev(1, 'ok', 'frames'),
+      ev(1, 'mediaError'),
+      ev(2, 'ok'),
+      ev(3, 'ok', 'manual'),
+      ev(4, 'skip'),
+      ev(5, 'ok', 'frames', '优酷'),
+      { ...ev(6, 'black'), at: 0 },
+    ],
+    runs: [],
+  };
+  const q = routes.qualityIndex(log, at);
+  const qq = q('a', '腾讯视频');
+  assert.deepEqual(
+    [qq.judged, qq.unverified, qq.observed, qq.manual, qq.failed, qq.rate],
+    [2, 1, 0, 1, 1, 0.5]
+  );
+  assert.equal(q('a', '优酷').rate, 1);
+  assert.equal(q('a', '爱奇艺'), null);
+});
+
+test('加载与画面中位数取各自线路的独立尝试，长卡顿按时长加权', () => {
+  const at = Date.now(),
+    id = 'a',
+    platform = '优酷';
+  const q = routes.qualityIndex(
+    {
+      events: [],
+      runs: [
+        {
+          at,
+          platform,
+          samples: [
+            { id, loadMs: 1000, firstMs: 3000, watch: 30000, stall: 0, longest: 30000 },
+            { id, loadMs: 2000, firstMs: 8000, watch: 15000, stall: 5000, longest: 12000 },
+            { id: 'b', firstMs: 19000 },
+          ],
+        },
+      ],
+    },
+    at
+  );
+  const a = q(id, platform);
+  assert.deepEqual(
+    [a.loadMs, a.firstMs, a.longest, a.stallRatio, a.tries, a.rate],
+    [1500, 5500, 30000, 0.1, 2, null]
+  );
+  assert.equal(q('b', platform).loadMs, null);
+  assert.equal(q('b', platform).stallRatio, null);
+});
+test('稳定实测优先，弱线路与待验证线路不能靠历史高分绕过筛选', () => {
+  const row = (id, adjustment, more = {}) => ({
+    id,
+    valid: true,
+    family: id,
+    feedback: { score: 0.5 },
+    quality: { adjustment },
+    ...more,
+  });
+  const ranked = routes.rank([
+    row('a', 0),
+    row('b', 0.15),
+    row('c', 0.3, { state: 'down' }),
+    row('d', 0.3, { trialOnly: true }),
+  ]);
+  assert.equal(routes.automatic(ranked).id, 'b');
+  assert.deepEqual(
+    ranked.map((r) => r.id),
+    ['b', 'a', 'c']
+  );
+});
+test('多订阅上游按主机和声明合并，展示分组不充当上游', () => {
+  const list = [
+    { id: 'a', prefix: 'https://video.test/play?url=', upstream: 'group1' },
+    { id: 'b', prefix: 'https://video.test/other?url=', upstream: 'group2' },
+    { id: 'c', prefix: 'https://other.test/?url=', upstream: 'group2' },
+    { id: 'd', prefix: 'https://last.test/?url=', group: 'group2' },
+  ];
+  const ids = directory.families(list);
+  assert.equal(ids.get('a'), ids.get('b'));
+  assert.equal(ids.get('a'), ids.get('c'));
+  assert.notEqual(ids.get('a'), ids.get('d'));
+  assert.equal(
+    directory.identity('https://VIDEO.test/play?opt=1&url='),
+    directory.identity('https://video.test/play?url={url}&opt=1')
+  );
+  assert.notEqual(
+    directory.identity('https://video.test/play?opt=1&url='),
+    directory.identity('https://video.test/play?opt=2&url=')
+  );
+});
+test('导入范围不随意扩大，变更后重新验证，导出保留平台及上游', () => {
+  const candidate = { ...remote, upstream: 'Studio-A', platforms: ['优酷', '腾讯视频', '优酷'] };
+  const parsed = parseFeed([candidate])[0];
+  assert.equal(parsed.upstream, 'studio-a');
+  assert.equal(directory.supports(parsed, '优酷'), true);
+  assert.equal(directory.supports(parsed, '爱奇艺'), false);
+  assert.equal(directory.supports(parsed, null), false);
+  assert.throws(() => parseFeed([{ ...remote, upstream: 'https://secret.invalid' }]));
+  assert.throws(() => parseFeed([{ ...remote, platforms: '优酷' }]));
+  const data = planFeed(initial, [candidate]).state;
+  const record = directory.snapshot(data).lines.at(-1);
+  assert.deepEqual(record.platforms, parsed.platforms);
+  assert.equal(record.upstream, 'studio-a');
+  data.lines.at(-1).trial = false;
+  const edited = planFeed(data, [{ ...candidate, platforms: ['爱奇艺'] }]).state.lines.at(-1);
+  assert.equal(edited.trial, true);
+  assert.deepEqual(edited.platforms, ['爱奇艺']);
+});

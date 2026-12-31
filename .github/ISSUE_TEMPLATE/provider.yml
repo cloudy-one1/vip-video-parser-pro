@@ -1,0 +1,46 @@
+name: 推荐公开播放器或线路
+description: 提交有公开接入说明、允许第三方嵌入的候选。维护者审核后才会考虑接入。
+title: "[候选线路] "
+body:
+  - type: markdown
+    attributes:
+      value: "这里的内容完全公开。请勿提交私人播放页、Cookie、令牌、账号、付费链接或含密钥的模板。"
+  - type: input
+    id: operator
+    attributes:
+      label: 服务名称与上游运营方
+      description: 若同一服务有多个域名，请一并说明。
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: 官方接入文档或授权说明
+      placeholder: https://provider.example.org/docs
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 接入类型
+      options:
+        - 通用授权播放页
+        - 平台专用播放器
+        - 公开 HLS 直链播放器
+        - 可订阅的公开线路清单
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 支持平台、接口格式与验证结果
+      description: 说明可嵌入范围、是否需要登录、使用限制和用自有样片验证的情况。
+    validations:
+      required: true
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: 公开提交确认
+      options:
+        - label: 我已核对接入说明，并确认提交的内容可公开且不含私人凭据。
+          required: true

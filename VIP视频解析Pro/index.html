@@ -214,7 +214,7 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.5</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.7</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="row">
@@ -245,6 +245,7 @@
       <button id="openExternalHls">发送公开链接并试播</button>
       <iframe
         id="externalPreview"
+        name="externalPreview"
         title="第三方 HLS 试播"
         sandbox="allow-scripts allow-same-origin"
         allow="autoplay; fullscreen"
@@ -252,9 +253,33 @@
         hidden
       ></iframe>
     </dialog>
+    <dialog id="matrix" aria-labelledby="matrixTitle">
+      <div class="row">
+        <h2 id="matrixTitle">平台播放矩阵</h2>
+        <button data-close>关闭</button>
+      </div>
+      <div class="matrix-nav">
+        <span class="hint">本机近 30 天 · 稳定次数 / 已判定次数</span>
+        <select id="matrixScope" aria-label="筛选矩阵线路">
+          <option value="all">全部线路</option>
+          <option value="trial">待验证线路</option>
+          <option value="tested">有记录的线路</option>
+        </select>
+        <button id="exportMatrix">导出记录</button>
+      </div>
+      <p class="hint" id="matrixIntro"></p>
+      <section id="matrixInspector" aria-live="polite"></section>
+      <div class="matrix-wrap" tabindex="0" role="region" aria-label="线路与平台对照，可左右滚动">
+        <table id="matrixTable"></table>
+      </div>
+      <p class="hint">
+        点击格子查看详情。未测和未确认不计入成功率，横线表示不适用。每次解析中，同条线路只取最后一次明确结果。上游按域名与清单标识归组。导出文件不含影片和接口地址。
+      </p>
+    </dialog>
     <dialog id="health" aria-labelledby="healthTitle">
       <div class="row">
         <h2 id="healthTitle">线路健康中心</h2>
+        <button id="matrixBtn">播放矩阵</button>
         <button data-close>关闭</button>
       </div>
       <div class="row">
@@ -328,6 +353,16 @@
         <p class="hint">
           只添加可信的 HTTPS 清单。启用的线路可能收到播放链接，检查更新时不会发送观看记录。
         </p>
+        <p class="hint">
+          <a
+            href="https://github.com/cloudy-one1/vip-video-parser-pro/issues/new?template=provider.yml"
+            target="_blank"
+            rel="noopener noreferrer"
+            >推荐公开线路</a
+          >
+          · 只提交允许公开接入的服务，不要包含个人链接或凭据。
+        </p>
+        <button id="refreshFeeds" hidden>检查全部订阅</button>
         <div id="sourceList"></div>
         <div class="row file-tools">
           <strong>本地 JSON</strong>
@@ -344,6 +379,7 @@
           <pre>
 {"version":1,"lines":[
   {"id":"demo","name":"示例线路",
+   "upstream":"demo","platforms":["腾讯视频","优酷"],
    "prefix":"https://example.org/play?url={url}",
    "group":"示例"}
 ]}</pre
@@ -354,6 +390,7 @@
       <div id="sourcePreview" hidden>
         <h3 id="planTitle"></h3>
         <div id="planSummary"></div>
+        <p id="sourceReview" class="hint"></p>
         <p id="trialImport" class="hint">
           新增和更换地址的线路先进入待验证池，手动试播并确认稳定后才会自动推荐。
         </p>
@@ -380,6 +417,15 @@
             placeholder="https://example.org/play?url={url}"
         /></label>
         <label>分组<input id="newLineGroup" maxlength="30" placeholder="选填" /></label>
+        <label
+          >上游标识<input
+            id="upstreamKey"
+            maxlength="60"
+            placeholder="同一服务的不同入口填写相同标识，选填"
+        /></label>
+        <label
+          >适用平台<input id="linePlatforms" maxlength="300" placeholder="腾讯视频、优酷（留空表示通用）"
+        /></label>
         <label><input id="newLineTrial" type="checkbox" /> 先手动试播，验证稳定后再推荐</label>
         <p class="hint" id="editHint"></p>
         <div role="alert" id="editError"></div>
@@ -450,6 +496,7 @@
     <script src="js/lib/routes.js"></script>
     <script src="js/lib/directory.js"></script>
     <script src="js/subscriptions.js"></script>
+    <script src="js/matrix.js"></script>
     <script src="js/lines-status.js"></script>
     <script src="js/lib/library.js"></script>
     <script src="js/lib/catalog.js"></script>

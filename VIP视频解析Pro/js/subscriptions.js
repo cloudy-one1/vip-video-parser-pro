@@ -35,6 +35,7 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
   }
   function render() {
     const state = getState();
+    $('#refreshFeeds').hidden = state.feeds.length < 2;
     $('#editDirectory').textContent = playing() ? '退出播放并管理 →' : '管理线路 →';
     $('#sourceCount').textContent =
       state.feeds.length +
@@ -94,6 +95,18 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
     $('#sourcePreview').hidden = false;
     $('#planTitle').textContent = title;
     const totals = {};
+    const afterLines = api.enabled(plan.state);
+    const groups = api.families(afterLines, window.DEFAULT_LINES);
+    const reviews = afterLines.filter((l) => l.trial).length;
+    $('#sourceReview').textContent =
+      '应用后启用 ' +
+      afterLines.length +
+      ' 条，按上游合并为 ' +
+      new Set(groups.values()).size +
+      ' 组，其中 ' +
+      reviews +
+      ' 条需按平台验证。' +
+      (plan.notice || '');
     const list = $('#planList');
     list.replaceChildren();
     for (const { kind, before, after } of plan.changes) {
@@ -108,6 +121,8 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
               label +
                 x.name +
                 (x.group ? ' · ' + x.group : '') +
+                (x.upstream ? ' · 上游 ' + x.upstream : '') +
+                (x.platforms?.length ? ' · ' + x.platforms.join('、') : '') +
                 (x.disabled ? ' · 停用' : '') +
                 (x.pinned ? ' · 置顶' : '')
             ),
@@ -116,6 +131,10 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
       };
       describe(after ? '本机 · ' : '', before);
       describe(before ? '清单 · ' : '', after);
+      if (after && groups.has(after.id)) {
+        const peer = afterLines.find((x) => x.id !== after.id && groups.get(x.id) === groups.get(after.id));
+        if (peer) info.append(el('small', '同组 · ' + peer.name));
+      }
       row.append(el('span', names[kind], 'change-' + kind), info);
       list.append(row);
     }
@@ -224,6 +243,69 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
       }
     }
   }
+  $('#refreshFeeds').onclick = async () => {
+    if (task) return;
+    const original = getState(),
+      controller = (task = new AbortController());
+    $('#sourceMain').inert = true;
+    message('正在核对全部订阅…');
+    const results = [],
+      skipped = [];
+    let cursor = 0;
+    // Bound requests, apply in directory order so a slower source never loses priority.
+    async function worker() {
+      while (cursor < original.feeds.length && !controller.signal.aborted) {
+        const index = cursor++,
+          feed = original.feeds[index];
+        const timer = new AbortController();
+        const stop = () => timer.abort();
+        controller.signal.addEventListener('abort', stop, { once: true });
+        const deadline = setTimeout(stop, 12000);
+        try {
+          results[index] = api.parse(await readRemote(feed.url, timer.signal), origin, true);
+        } catch {
+          skipped.push(feed.name);
+        } finally {
+          clearTimeout(deadline);
+          controller.signal.removeEventListener('abort', stop);
+        }
+      }
+    }
+    try {
+      await Promise.all([worker(), worker(), worker()]);
+      if (task !== controller) return;
+      if (original !== getState()) throw Error('线路已更改，请重新预览');
+      let state = original;
+      const changes = [];
+      for (const [index, feed] of original.feeds.entries()) {
+        if (!results[index]) continue;
+        try {
+          const plan = api.plan(state, results[index], feed, uid, Date.now());
+          state = plan.state;
+          changes.push(...plan.changes);
+        } catch {
+          skipped.push(feed.name);
+        }
+      }
+      if (state === original) throw Error('所有订阅均未更新，原有线路已保留。');
+      state.feeds = original.feeds.map((feed) => state.feeds.find((x) => x.id === feed.id));
+      showPlan(
+        '批量核对 · ' +
+          (original.feeds.length - skipped.length) +
+          ' / ' +
+          original.feeds.length +
+          ' 个订阅',
+        { state, changes, notice: skipped.length ? '未更新，保留原清单 · ' + skipped.join('、') : '' }
+      );
+    } catch (e) {
+      if (task === controller) message(e.message, true);
+    } finally {
+      if (task === controller) {
+        task = null;
+        $('#sourceMain').inert = false;
+      }
+    }
+  };
   form.onsubmit = (e) => {
     e.preventDefault();
     try {
@@ -266,6 +348,8 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
     $('#newLinePrefix').value = line?.prefix || '';
     $('#newLineGroup').value = line?.group || '';
     $('#newLineTrial').checked = !line || !!line.trial;
+    $('#upstreamKey').value = line?.upstream || '';
+    $('#linePlatforms').value = (line?.platforms || []).join('、');
     $('#newLinePrefix').oninput = () => {
       if (line && $('#newLinePrefix').value !== line.prefix) $('#newLineTrial').checked = true;
     };
@@ -283,9 +367,25 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
         if (!name) throw Error('请填写线路名称');
         if (state.lines.some((x) => x !== line && api.identity(x.prefix) === api.identity(prefix)))
           throw Error('接口已存在，请修改地址');
-        if (line && name === line.name && prefix === line.prefix && group === (line.group || ''))
+        const scope = api.metadata(
+          $('#upstreamKey').value.trim(),
+          $('#linePlatforms')
+            .value.split(/[、,，]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+        const trial = $('#newLineTrial').checked;
+        if (
+          line &&
+          line.name === name &&
+          line.prefix === prefix &&
+          (line.group || '') === group &&
+          (line.upstream || '') === scope.upstream &&
+          JSON.stringify(line.platforms || []) === JSON.stringify(scope.platforms) &&
+          !!line.trial === trial
+        )
           return $('#lineEdit').close();
-        const item = { ...(line || { id: uid() }), name, group, prefix, trial: $('#newLineTrial').checked };
+        const item = { ...(line || { id: uid() }), name, group, prefix, trial, ...scope };
         if (line?.source) item.local = true;
         const lines = line ? state.lines.map((x) => (x === line ? item : x)) : [...state.lines, item];
         $('#groupFilter').value = '';
@@ -351,6 +451,8 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
         line.group,
         line.disabled ? '已停用' : '',
         line.trial ? '需稳定验证' : '',
+        line.upstream ? '上游 ' + line.upstream : '',
+        line.platforms?.join('、'),
       ].filter(Boolean);
       text.append(el('strong', line.name), el('small', meta.join(' · ')), el('code', line.prefix));
       const actions = el('div', null, 'row');

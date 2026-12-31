@@ -7,7 +7,6 @@
   /* 纯函数核心库（js/lib/core.js，与 tests/core.test.js 单测同源） */
   if (!window.VVPRO_CORE) throw new Error('js/lib/core.js 未加载');
   const normalizeUrl = window.VVPRO_CORE.normalizeUrl;
-  const familyOf = window.VVPRO_CORE.familyOf;
 
   /* ---------- 本地存储 ---------- */
   const LS = {
@@ -147,7 +146,16 @@
     for (const line of directory.lines) if (line.disabled) delete lineStatus[line.id];
     const stale = new Set(
       applied.lines
-        .filter((old) => !directory.lines.some((x) => x.id === old.id && x.prefix === old.prefix))
+        .filter(
+          (old) =>
+            !directory.lines.some(
+              (x) =>
+                x.id === old.id &&
+                x.prefix === old.prefix &&
+                (x.upstream || '') === (old.upstream || '') &&
+                JSON.stringify(x.platforms || []) === JSON.stringify(old.platforms || [])
+            )
+        )
         .map((x) => x.id)
     );
     if (stale.size) {
@@ -157,6 +165,13 @@
         delete failMemo[id];
       }
       log.events = log.events.filter((e) => !stale.has(e.id));
+      for (const run of log.runs) {
+        if (Array.isArray(run.samples)) run.samples = run.samples.filter((sample) => !stale.has(sample.id));
+        if (stale.has(run.frameLine)) {
+          delete run.frameLine;
+          delete run.frameMs;
+        }
+      }
       for (const run of log.runs)
         if (Array.isArray(run.stalledLines))
           run.stalledLines = run.stalledLines.filter((id) => !stale.has(id));
@@ -452,7 +467,9 @@
   function availableLines(url, filter) {
     const embed = engine.embed(url);
     const extras = embed ? [embed] : filter ? engine.players.filter((p) => p.platform === filter) : [];
-    return [...lines, ...extras.filter((p) => !lines.some((l) => l.id === p.id))];
+    const platform = filter || platformOf(url);
+    const eligible = !url && !filter ? lines : lines.filter((l) => directoryApi.supports(l, platform));
+    return [...eligible, ...extras.filter((p) => !lines.some((l) => l.id === p.id))];
   }
   function buildParseUrl(line, url) {
     const embed = engine.embed(url);
@@ -528,6 +545,10 @@
 
   let explicitLine = false;
   function selectLine(id, automatic = false) {
+    const target = currentUrl || normalizeUrl(input.value);
+    const candidate = lines.find((l) => l.id === id);
+    if (candidate && lib.valid(target) && !directoryApi.supports(candidate, platformOf(target)))
+      return toast('该线路未声明支持这个平台', 'error');
     explicitLine = !session?.lineId;
     if (activeLineId === id) {
       renderLines();
@@ -641,10 +662,19 @@
   function defaultRoute(line) {
     return window.DEFAULT_LINES.some((d) => d.id === line.id && d.prefix === line.prefix);
   }
-  function routeRows(url, filter) {
+  function routeRows(url, filter, quality = engine.qualityIndex(log, Date.now())) {
     const platform = filter ?? (platformOf(url) || ''),
       now = Date.now();
-    return availableLines(url, filter).map((line) => {
+    const entries = availableLines(url, filter);
+    // Cross-platform history is only a cold-start hint. As soon as there is
+    // feedback for this platform, use it consistently across its candidates.
+    const scoped = platform ? log.events.filter((e) => e.platform === platform) : [];
+    const votes = scoped.length ? scoped : log.events;
+    const families = directoryApi.families(
+      [...lines, ...entries.filter((x) => !lines.includes(x))],
+      window.DEFAULT_LINES
+    );
+    return entries.map((line) => {
       const original = defaultRoute(line);
       const history = engine.trend(
         original ? window.LINES_STATUS?.daily : null,
@@ -673,12 +703,11 @@
         history,
         paused: paused || evidence.tier === 'paused',
         localMs,
-        family: original
-          ? familyOf(window.DEFAULT_LINES.find((d) => d.id === line.id))
-          : originOf(line.prefix),
+        family: families.get(line.id),
+        quality: quality(line.id, platform),
         valid: lib.valid(line.prefix) && !prefixPointsAtSelf(line.prefix),
         recent,
-        feedback: engine.feedback(log.events, line.id, platform, now, log.runs),
+        feedback: engine.feedback(votes, line.id, platform, now, log.runs),
       };
     });
   }
@@ -713,11 +742,13 @@
       ? '暂无推荐，请手动选线'
       : explicitLine
         ? '手动指定'
-        : row.feedback.matched
-          ? '参考本机平台反馈'
-          : row.state === 'up' && row.localMs
-            ? '本机响应 ' + row.localMs + ' ms'
-            : STATUS_META[row.state]?.label;
+        : row.quality?.judged
+          ? '本平台稳定 ' + row.quality.stable + '/' + row.quality.judged
+          : row.feedback.matched
+            ? '参考本机平台反馈'
+            : row.state === 'up' && row.localMs
+              ? '本机响应 ' + row.localMs + ' ms'
+              : STATUS_META[row.state]?.label;
     $('#recText').textContent =
       title +
       ' · ' +
@@ -729,7 +760,8 @@
 
   function renderHealth() {
     const platform = $('#feedbackPlatform').value;
-    const rows = routeRows(null, platform);
+    const quality = engine.qualityIndex(log, Date.now());
+    const rows = routeRows(null, platform, quality);
     const matching = (e) => !platform || e.platform === platform;
     $('#healthTime').textContent = snapshotLabel() + ' · 趋势按 UTC 日期统计';
     $('#probeBtn').disabled = checking;
@@ -761,7 +793,7 @@
     const priorities = [...new Set([...log.runs, ...log.events].map((r) => r.platform).filter(Boolean))];
     $('#platformCoverage').replaceChildren(
       ...priorities.map((name) => {
-        const scoped = routeRows(null, name);
+        const scoped = routeRows(null, name, quality);
         const groups = new Set(
           scoped
             .filter((r) => r.tier === 'core' || (r.tier === 'backup' && r.evidence.wins > 0))
@@ -956,7 +988,17 @@
     if (!s?.run) return;
     const r = s.run.record,
       now = performance.now();
+    const sample = s.sample;
+    if (signal === 'frames' && sample.firstMs === undefined) sample.firstMs = Math.round(now - s.started);
     if (s.signal === 'frames' || s.signal === 'stalled') {
+      const delta = Math.round(Math.min(6500, now - s.observedAt));
+      if (s.signal === 'frames') {
+        sample.watch += delta;
+        if (signal === 'frames' && now - s.observedAt <= 6500) {
+          s.playingMs = (s.playingMs || 0) + delta;
+          sample.longest = Math.max(sample.longest, s.playingMs);
+        } else s.playingMs = 0;
+      } else sample.stall += delta;
       if (s.signal === 'frames' && signal === 'frames' && now - s.observedAt <= 6500) {
         s.continuous = (s.continuous || 0) + now - s.observedAt;
         if (s.continuous >= 30000 && s.vote) stable(s, 'frames');
@@ -970,7 +1012,10 @@
       r.stalledLines ??= [];
       if (!r.stalledLines.includes(s.lineId)) r.stalledLines.push(s.lineId);
       // Include the detection window in the stall, not in playback.
-      const lag = Math.min(5000, r.watchMs || 0);
+      const lag = Math.min(5000, sample.watch, r.watchMs || 0);
+      sample.watch -= lag;
+      sample.stall += lag;
+      sample.stalls++;
       r.watchMs -= lag;
       r.stallMs = (r.stallMs || 0) + lag;
     }
@@ -1330,6 +1375,41 @@
     btn.onclick = fn;
     return btn;
   }
+  window.mountQualityMatrix({
+    $,
+    el,
+    button,
+    engine,
+    openData() {
+      pruneLog();
+      const quality = engine.qualityIndex(log, Date.now());
+      const platforms = window.PLATFORMS.map((p) => p.name);
+      if ([...log.runs, ...log.events].some((r) => !r.platform)) platforms.push('');
+      const current = normalizeUrl(input.value);
+      const url = lib.valid(current) && !lib.direct(current) ? current : null;
+      if (url && !platformOf(url) && !platforms.includes('')) platforms.push('');
+      const columns = platforms.map((platform) => ({
+        platform,
+        rows: routeRows(null, platform, quality).filter((row) => {
+          const line = lines.find((l) => l.id === row.id);
+          return !line || directoryApi.supports(line, platform);
+        }),
+      }));
+      const providers = availableLines(url);
+      return {
+        columns,
+        currentPlatform: url ? platformOf(url) || '' : null,
+        canPlay: (id) => !!url && providers.some((p) => p.id === id) && !session,
+        start(id) {
+          if (!url || session || normalizeUrl(input.value) !== url) return;
+          $('#matrix').close();
+          $('#health').close();
+          accepted = false;
+          play(url, { manualId: id });
+        },
+      };
+    },
+  });
   const refreshEditor = window.mountSubscriptions({
     $,
     el,
@@ -1721,6 +1801,14 @@
       show: opts.show,
       index: opts.index,
     });
+    if (!own) {
+      s.started = performance.now();
+      s.sample = { id: line.id, watch: 0, stall: 0, stalls: 0, longest: 0 };
+      run.record.samples ??= [];
+      run.record.samples.push(s.sample);
+      if (run.record.samples.length > 64) run.record.samples.shift();
+      saveLog();
+    }
     currentUrl = url;
     frameLoaded = false;
     $('#home').hidden = true;
@@ -1799,6 +1887,8 @@
       $('#playerLoading').hidden = true;
       if (file) frame.contentWindow.postMessage({ localVideo: file }, '*');
       if (!own) {
+        s.sample.loadMs = Math.round(performance.now() - s.started);
+        saveLog();
         $('#playStatus').textContent = '页面已加载 · 播放待确认';
         s.attempt.kind = 'loaded';
         watchPlayback(s, frame, target);

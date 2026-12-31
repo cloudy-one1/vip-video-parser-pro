@@ -193,6 +193,107 @@
         streak >= 3 ? 'paused' : wins.size >= 2 ? 'core' : candidate && !wins.size ? 'trial' : 'backup';
       return { tier, streak, wins: wins.size };
     }
+    // Final outcome per run and line. A later failure supersedes an earlier OK.
+    // Neutral skips and short confirmations never become failed playback tests.
+    function qualityIndex(log, now) {
+      const cells = new Map();
+      function cell(id, platform) {
+        const key = JSON.stringify([id, platform || '']);
+        if (!cells.has(key))
+          cells.set(key, {
+            last: new Map(),
+            loads: [],
+            first: [],
+            watch: 0,
+            stall: 0,
+            stalls: 0,
+            longest: 0,
+            tries: 0,
+          });
+        return cells.get(key);
+      }
+      const fresh = (r) => Number.isFinite(r?.at) && now >= r.at && now - r.at < 30 * DAY;
+      for (const [index, e] of log.events.entries()) {
+        if (
+          !fresh(e) ||
+          !(
+            e.kind === 'ok' ||
+            [
+              'timeout',
+              'preflight',
+              'mediaError',
+              'black',
+              'error',
+              'wrong',
+              'ads',
+              'stall',
+              'stuck',
+            ].includes(e.kind)
+          )
+        )
+          continue;
+        const c = cell(e.id, e.platform),
+          key = e.runAt ?? 'legacy' + index;
+        if (!c.last.has(key) || c.last.get(key).at <= e.at) c.last.set(key, e);
+      }
+      for (const run of log.runs) {
+        if (!fresh(run) || !Array.isArray(run.samples)) continue;
+        for (const sample of run.samples) {
+          if (!sample?.id) continue;
+          const c = cell(sample.id, run.platform);
+          c.tries++;
+          for (const k of ['watch', 'stall', 'stalls'])
+            if (Number.isFinite(sample[k]) && sample[k] > 0) c[k] += sample[k];
+          if (Number.isFinite(sample.longest)) c.longest = Math.max(c.longest, sample.longest);
+          if (Number.isFinite(sample.loadMs)) c.loads.push(sample.loadMs);
+          if (Number.isFinite(sample.firstMs)) c.first.push(sample.firstMs);
+        }
+      }
+      function median(values) {
+        if (!values.length) return null;
+        values.sort((a, b) => a - b);
+        return (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2;
+      }
+      const summaries = new Map();
+      for (const [key, c] of cells) {
+        const records = [...c.last.values()];
+        const good = records.filter((e) => e.kind === 'ok');
+        const observed = good.filter((e) => e.stable === 'frames').length;
+        const manual = good.filter((e) => e.stable === 'manual').length;
+        const stable = observed + manual,
+          failed = records.length - good.length,
+          judged = stable + failed;
+        const loadMs = median(c.loads),
+          firstMs = median(c.first);
+        const stallRatio = c.watch + c.stall ? c.stall / (c.watch + c.stall) : null;
+        // Shrink tiny samples towards neutral. Timing penalties are bounded and
+        // apply only after at least one independently confirmed stable result.
+        const bonus = judged ? 0.7 * ((stable + 1) / (judged + 2) - 0.5) : 0;
+        const penalty = stable
+          ? (firstMs > 10000 ? 0.04 : 0) +
+            (loadMs > 8000 ? 0.04 : 0) +
+            (c.watch + c.stall >= 30000 && stallRatio >= 0.03 ? 0.08 : 0)
+          : 0;
+        summaries.set(key, {
+          tries: c.tries,
+          observed,
+          manual,
+          stable,
+          failed,
+          judged,
+          unverified: good.length - stable,
+          rate: judged ? stable / judged : null,
+          loadMs,
+          firstMs,
+          stallRatio,
+          stalls: c.stalls,
+          longest: c.longest,
+          adjustment: bonus - penalty,
+        });
+      }
+      return (id, platform) => summaries.get(JSON.stringify([id, platform || ''])) || null;
+    }
+
     function rank(rows, tried = [], previous) {
       const seen = new Set(tried);
       const families = new Set(rows.filter((r) => seen.has(r.id)).map((r) => r.family));
@@ -202,7 +303,12 @@
           const localSpeed =
             r.state === 'up' && r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
           const health = { up: 0.12, unknown: 0, blocked: -0.2, down: -0.35 }[r.state] || 0;
-          const score = r.feedback.score + health + localSpeed + (r.id === previous ? 0.04 : 0);
+          const score =
+            r.feedback.score +
+            health +
+            localSpeed +
+            (r.id === previous ? 0.04 : 0) +
+            (r.quality?.adjustment || 0);
           return {
             ...r,
             score,
@@ -260,6 +366,7 @@
       players,
       pool,
       tierNames,
+      qualityIndex,
       publicHls,
       hlsPlayers,
       sampleStatus,
