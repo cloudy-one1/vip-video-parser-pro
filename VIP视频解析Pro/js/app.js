@@ -126,6 +126,12 @@
   } catch {
     toast('本机线路配置不可用，已载入旧版线路', 'error');
   }
+  // Retire only untouched built-ins. Keep existing custom choices and avoid an empty directory.
+  const retained = directory.lines.filter((l) => {
+    const old = window.RETIRED_ROUTES?.[l.id];
+    return !old || l.source || l.group || l.pinned || l.local || l.name !== old[0] || l.prefix !== old[1];
+  });
+  if (retained.some((l) => !l.disabled)) directory = { ...directory, lines: retained };
   let applied = directory;
   lines = directoryApi.enabled(directory);
   let activeLineId = LS.get(KEYS.active, null);
@@ -306,7 +312,11 @@
     const time = Date.parse(window.LINES_STATUS?.checkedAt);
     if (!Number.isFinite(time)) return '暂无每日快照';
     const expired = !engine.fresh('tool', time, Date.now());
-    return '每日快照 ' + new Date(time).toLocaleString() + (expired ? '（已过期，仅供回顾）' : '');
+    return (
+      (window.LINES_STATUS.source === 'local-http' ? '发布前入口体检 ' : '每日快照 ') +
+      new Date(time).toLocaleString() +
+      (expired ? '（已过期，仅供回顾）' : '')
+    );
   }
   function renderStatusSummary() {
     const known = lines.map((l) => statusOf(l.id)).filter((r) => r.status !== 'unknown');
@@ -372,7 +382,12 @@
 
   function reportGateway(lineId, ok, platform) {
     const gateway = lineStatus[lineId]?.gateway;
-    if (!$('#gateway').checked || !GATEWAY || !gatewayOn || !engine.fresh('gateway', gateway?.at, Date.now()))
+    if (
+      !$('#gateway').checked ||
+      !GATEWAY ||
+      !gatewayOn ||
+      !engine.fresh('gateway', gateway?.at, Date.now())
+    )
       return;
     try {
       fetch(GATEWAY + '/api/report', {
@@ -584,6 +599,8 @@
   const labels = {
     loading: '加载中',
     loaded: '待确认',
+    mediaError: '播放器报错',
+    unverified: '未确认，已换线',
     timeout: '超时',
     preflight: '网关预检未连通',
     ok: '已确认',
@@ -672,12 +689,23 @@
   }
 
   function renderHealth() {
+    const platform = $('#feedbackPlatform').value;
     const rows = routeRows(null);
+    const matching = (e) => !platform || e.platform === platform;
     $('#healthTime').textContent = snapshotLabel() + ' · 趋势按 UTC 日期统计';
     $('#probeBtn').disabled = checking;
     $('#probeBtn').textContent = checking ? '正在体检…' : '本机体检';
     pruneLog();
-    const m = engine.metrics(log.runs);
+    const runs = log.runs.filter(matching),
+      events = log.events.filter(matching);
+    const m = engine.metrics(runs);
+    const signals = runs.filter((r) => Number.isFinite(r.frameMs));
+    $('#mediaSample').textContent =
+      '收到画面推进信号 ' +
+      signals.length +
+      ' 次 · 播放器报错 ' +
+      events.filter((e) => e.kind === 'mediaError').length +
+      ' 次 · 无信号不代表播放失败';
     $('#healthSample').textContent =
       '本机近 30 天 · 发起 ' + m.total + ' 次，确认能播 ' + m.confirmed + ' 次';
     const cards = [
@@ -703,7 +731,7 @@
     box.replaceChildren(
       ...rows.map((r) => {
         const h = r.history,
-          fb = r.feedback;
+          fb = platform ? engine.feedback(events, r.id, platform, Date.now()) : r.feedback;
         const detail = el('details');
         detail.dataset.id = r.id;
         detail.open = opened.has(r.id);
@@ -736,7 +764,7 @@
           metric('本机确认', fb.count ? fb.ok + '/' + fb.count : '—')
         );
         const counts = {};
-        for (const e of log.events.filter((e) => e.id === r.id)) counts[e.kind] = (counts[e.kind] || 0) + 1;
+        for (const e of events.filter((e) => e.id === r.id)) counts[e.kind] = (counts[e.kind] || 0) + 1;
         const info = el('div', null, 'health-details');
         const { http, local } = statusOf(r.id);
         const source = http
@@ -758,6 +786,12 @@
           ),
           el(
             'div',
+            '收到画面推进信号 · ' +
+              signals.filter((s) => s.frameLine === r.id).length +
+              ' 次（按每次解析首条回传计）'
+          ),
+          el(
+            'div',
             '本机反馈 · ' +
               (Object.entries(counts)
                 .map(([k, n]) => labels[k] + ' ' + n)
@@ -769,7 +803,11 @@
       })
     );
   }
+  $('#feedbackPlatform').onchange = renderHealth;
   $('#healthBtn').onclick = () => {
+    const filter = $('#feedbackPlatform');
+    const platforms = new Set([...log.runs, ...log.events].map((x) => x.platform).filter(Boolean));
+    filter.replaceChildren(new Option('全部平台', ''), ...[...platforms].map((p) => new Option(p, p)));
     renderHealth();
     $('#health').showModal();
   };
@@ -793,11 +831,14 @@
     renderLines();
   };
 
-  function startRun() {
-    const record = { at: Date.now() };
+  let trialRequested = false;
+  function startRun(url) {
+    const record = { at: Date.now(), platform: platformOf(url) || '' };
     log.runs.push(record);
     saveLog();
-    return { record, attempts: [], automatic: 0, switches: 0 };
+    const trial = trialRequested && autoSwitch;
+    trialRequested = false;
+    return { record, attempts: [], automatic: 0, switches: 0, trial };
   }
   function nextCandidate(s, automatic = false) {
     return choose(
@@ -807,9 +848,116 @@
       automatic
     );
   }
+
+  // One handshake per document. No URL, media position or title is sent.
+  function watchPlayback(s, frame, target) {
+    const origin = new URL(target).origin;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, '0')
+    ).join('');
+    const receive = (e) => {
+      if (
+        session !== s ||
+        s.attempt.kind !== 'loaded' ||
+        e.origin !== origin ||
+        e.source !== frame.contentWindow ||
+        e.data?.type !== 'vvpro:status:1' ||
+        e.data.id !== id
+      )
+        return;
+      const signal = e.data.status;
+      if (!['ready', 'frames', 'media-error'].includes(signal)) return;
+      if (signal === 'ready') {
+        s.ready = true;
+        renderTrial(s);
+        return;
+      }
+      clearWatch(s);
+      if (signal === 'media-error') {
+        if ($('#report').open) $('#report').close();
+        finishAttempt(s, 'mediaError');
+        return;
+      }
+      s.frames = true;
+      if (s.run.record.frameMs === undefined) {
+        s.run.record.frameMs = Math.max(0, Date.now() - s.run.record.at);
+        s.run.record.frameLine = s.lineId;
+        saveLog();
+      }
+      $('#playStatus').textContent = '播放器报告画面推进 · 内容待确认';
+      renderTrial(s);
+    };
+    window.addEventListener('message', receive);
+    s.unwatch = () => window.removeEventListener('message', receive);
+    frame.contentWindow.postMessage({ type: 'vvpro:watch:1', id }, origin);
+    s.seconds = 15;
+    s.tick = setInterval(() => {
+      if (session !== s || s.attempt.kind !== 'loaded') return clearWatch(s);
+      if (document.hidden || document.querySelector('dialog[open]')) return;
+      if (!autoSwitch || !s.run.trial || s.run.automatic >= AUTO_SWITCH_MAX) return;
+      s.seconds--;
+      if (s.seconds <= 0) {
+        clearInterval(s.tick);
+        // Unknown is not failure. Don't penalize the line or unload it without a replacement.
+        if (nextCandidate(s, true)) {
+          s.attempt.kind = 'unverified';
+          switchLine(true);
+        } else {
+          s.run.trial = false;
+          renderTrial(s);
+          $('#trialStatus').textContent = '暂无可自动切换的线路，已保留当前页面';
+        }
+      } else renderTrial(s);
+    }, 1000);
+    renderTrial(s);
+  }
+  function clearWatch(s) {
+    clearTimeout(s.timer);
+    clearInterval(s.tick);
+    s.unwatch?.();
+    s.unwatch = null;
+  }
+  function renderTrial(s) {
+    if (!s?.run || s !== session) return;
+    const loaded = s.attempt.kind === 'loaded';
+    const limit = s.run.automatic >= AUTO_SWITCH_MAX;
+    $('#blackSwitch').hidden = !loaded;
+    $('#trialOption').hidden = !loaded || s.frames || !autoSwitch || limit || s.seconds <= 0;
+    $('#trialMode').checked = !!s.run.trial;
+    const text = $('#trialStatus');
+    text.classList.toggle(
+      'counting',
+      Boolean(loaded && !s.frames && autoSwitch && s.run.trial && !limit && s.seconds > 0)
+    );
+    if (!loaded) text.textContent = labels[s.attempt.kind];
+    else if (s.frames) text.textContent = '检测到视频帧在推进，已停止计时。请核对是否为正片。';
+    else if (autoSwitch && s.run.trial && !limit)
+      text.textContent =
+        s.seconds > 0
+          ? s.seconds + ' 秒后尝试下一条 · 能看请点「确认能播」'
+          : '暂无可自动切换的线路，已保留当前页面';
+    else
+      text.textContent = s.ready
+        ? '播放器已连接，等待画面信号'
+        : '尚无播放信号。看到正片后请确认，黑屏可直接换线。';
+  }
+  $('#blackSwitch').onclick = () => finishAttempt(session, 'black');
+  $('#trialMode').onchange = (e) => {
+    const s = session;
+    if (!s?.run || s.attempt.kind !== 'loaded') return;
+    s.run.trial = e.target.checked && autoSwitch;
+    s.seconds = 15;
+    renderTrial(s);
+  };
+  $('#allowSwitch').onchange = (e) => {
+    $('#allowTrial').disabled = !e.target.checked;
+    if (!e.target.checked) $('#allowTrial').checked = false;
+  };
+
   function renderRun() {
     const s = session;
     if (!s?.run) return;
+    renderTrial(s);
     const attempts = s.run.attempts;
     const next = nextCandidate(s);
     $('#routeTitle').textContent =
@@ -842,7 +990,7 @@
   }
   function stopAttempt(kind) {
     const s = session;
-    clearTimeout(s.timer);
+    clearWatch(s);
     s.attempt.kind = kind;
     const idle = $('#player').cloneNode(false);
     idle.removeAttribute('src');
@@ -854,11 +1002,12 @@
   function finishAttempt(s, kind) {
     if (session !== s || !s?.run || !['loading', 'loaded'].includes(s.attempt.kind)) return;
     const ok = kind === 'ok';
-    const autoFailure = kind === 'timeout' || kind === 'preflight';
+    const autoFailure = kind === 'timeout' || kind === 'preflight' || kind === 'mediaError';
     const at = Date.now(),
       platform = platformOf(currentUrl);
     if (ok) {
       if (s.attempt.kind !== 'loaded') return;
+      clearWatch(s);
       clearFail(s.lineId);
       s.attempt.kind = 'ok';
       $('#playStatus').textContent = '已确认能播';
@@ -1031,7 +1180,8 @@
       ['favorites', 'url'],
       ['following', 'series'],
     ]) {
-      if (has(list, item, key)) library[list] = [item, ...library[list].filter((x) => x[key] !== item[key])];
+      if (has(list, item, key))
+        library[list] = [item, ...library[list].filter((x) => x[key] !== item[key])];
     }
     persist();
     if (!updating) renderHistory();
@@ -1197,7 +1347,9 @@
       if (!episodes.length) throw Error();
       const show = { c, episodes };
       if (item) {
-        const i = episodes.findIndex((ep) => ep.url === item.url || c.name + ' · ' + ep.name === item.title);
+        const i = episodes.findIndex(
+          (ep) => ep.url === item.url || c.name + ' · ' + ep.name === item.title
+        );
         if (i >= 0) {
           episode(show, i, item);
           return;
@@ -1245,7 +1397,7 @@
   // Replace the iframe on every attempt. Events from stale documents never update this session.
   function closePlayer() {
     if (!session) return;
-    clearTimeout(session.timer);
+    clearWatch(session);
     if ($('#report').open) $('#report').close();
     session = null;
     currentUrl = '';
@@ -1290,6 +1442,8 @@
       $('#riskLine').textContent =
         (platformOf(url) || '播放页') + ' · ' + line.name + ' · ' + new URL(line.prefix).hostname;
       $('#allowSwitch').checked = autoSwitch;
+      $('#allowTrial').checked = false;
+      $('#allowTrial').disabled = !autoSwitch;
       $('#risk').showModal();
       return;
     }
@@ -1309,13 +1463,13 @@
       : buildParseUrl(line, url);
     if (!own && (!lib.valid(target) || prefixPointsAtSelf(target))) return toast('请检查线路地址', 'error');
     dismissSearch();
-    if (session) clearTimeout(session.timer);
+    if (session) clearWatch(session);
     let run, attempt;
     if (!own) {
       activeLineId = line.id;
       explicitLine = false;
       saveLines();
-      run = repeat || startRun();
+      run = repeat || startRun(url);
       if (repeat) {
         if (['loading', 'loaded'].includes(session.attempt.kind)) session.attempt.kind = 'skip';
         if (session.lineId !== line.id) run.switches++;
@@ -1345,7 +1499,9 @@
     $('#lineActions').hidden = own;
     $('#routePanel').hidden = own;
     if (!own) {
-      $('#liveLine').replaceChildren(...lines.map((l) => new Option(l.name, l.id, false, l.id === line.id)));
+      $('#liveLine').replaceChildren(
+        ...lines.map((l) => new Option(l.name, l.id, false, l.id === line.id))
+      );
       $('#liveLine').onchange = (e) => selectLine(e.target.value);
     }
     $('#goodLineBtn').disabled = true;
@@ -1380,6 +1536,7 @@
       if (!own) {
         $('#playStatus').textContent = '页面已加载 · 播放待确认';
         s.attempt.kind = 'loaded';
+        watchPlayback(s, frame, target);
         renderRun();
       }
     };
@@ -1542,15 +1699,21 @@
 
   $('#switchLineBtn').onclick = $('#loadingSwitchBtn').onclick = switchLine;
   $('#closePlayerBtn').onclick = closePlayer;
-  $('#reloadBtn').onclick = () => play(currentUrl, { skipHistory: true, start: session.item.position || 0 });
+  $('#reloadBtn').onclick = () =>
+    play(currentUrl, { skipHistory: true, start: session.item.position || 0 });
   $('#autoSwitchBtn').onclick = () => {
     autoSwitch = !autoSwitch;
+    if (session?.run) {
+      session.run.trial = false;
+      renderTrial(session);
+    }
     LS.set(KEYS.autoSwitch, autoSwitch);
     renderAutoSwitch();
   };
   $('#acceptRisk').onclick = () => {
     accepted = true;
     autoSwitch = $('#allowSwitch').checked;
+    trialRequested = autoSwitch && $('#allowTrial').checked;
     LS.set(KEYS.autoSwitch, autoSwitch);
     renderAutoSwitch();
     $('#risk').close();

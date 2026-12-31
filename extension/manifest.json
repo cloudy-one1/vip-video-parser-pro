@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "VIP解析 Pro · 解析页净化",
-  "version": "2.0.1",
-  "description": "为 VIP 视频解析 Pro 的 10 条解析线路站与嵌套播放器提供网络层广告拦截 + scriptlet 净化。规则仅对解析站生效,不影响日常浏览。",
+  "version": "2.3.0",
+  "description": "为 VIP 视频解析 Pro 的线路页提供广告过滤与可选的播放状态回传。",
   "permissions": [
     "declarativeNetRequest"
   ],
@@ -45,7 +45,7 @@
         "*://*.wsyzy.vip/*",
         "https://cloudy-one1.github.io/vip-video-parser-pro/*"
       ],
-      "js": ["content/engine.js"],
+      "js": ["content/engine.js", "content/playback.js"],
       "run_at": "document_start",
       "all_frames": true
     }

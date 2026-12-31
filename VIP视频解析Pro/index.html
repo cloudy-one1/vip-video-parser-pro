@@ -159,6 +159,15 @@
           </div>
         </div>
         <div id="routePanel" hidden>
+          <div class="trial-row">
+            <div>
+              <div id="trialStatus" role="status"></div>
+              <label id="trialOption"
+                ><input id="trialMode" type="checkbox" /> 限时试播 · 15 秒无信号且未确认时换线</label
+              >
+            </div>
+            <button id="blackSwitch">黑屏，换一条</button>
+          </div>
           <div class="row">
             <strong id="routeTitle" role="status"></strong>
             <div class="actions">
@@ -196,7 +205,7 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.2</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.3</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="row">
@@ -220,23 +229,30 @@
         <button id="probeBtn">本机体检</button>
       </div>
       <div id="healthMetrics"></div>
-      <div id="healthSample" class="hint"></div>
+      <div class="row" id="compatibility">
+        <div id="healthSample" class="hint"></div>
+        <select id="feedbackPlatform" aria-label="按平台查看本机播放反馈">
+          <option value="">全部平台</option>
+        </select>
+      </div>
+      <div class="hint" id="mediaSample"></div>
       <div class="health-grid health-head">
         <span>线路 / 当前状态</span><span>近 30 天 · 左早右晚</span><span>7 日可达</span
-        ><span>本机响应</span><span>本机确认</span>
+        ><span>本机响应</span><span>手动确认</span>
       </div>
       <div id="healthRows"></div>
       <div class="legend">
         <span>可达</span><span>受限</span><span>未连通</span><span>缺测</span> · 点线路查看详情
       </div>
       <p class="hint">
-        本机响应仅记录耗时，错误页也可能有响应。近 7 天只统计有记录的日期，连续 3 天未连通暂停推荐。手动指定仍可用。
+        本机响应仅记录耗时，错误页也可能有响应。近 7 天只统计有记录的日期，连续 3
+        天未连通暂停推荐。手动指定仍可用。
       </p>
       <details>
         <summary>本机统计说明与清理</summary>
         <p>
           近 30 天最多保存 200 次解析和 500
-          条反馈，不保存影片地址。首条确认占比以发起的解析为分母，耗时与换线次数只统计首次确认能播的会话，包含手动操作时间。各线路的确认数以明确反馈和超时总数为分母。
+          条反馈，不保存影片地址。首条确认占比以发起的解析为分母，耗时与换线次数只统计首次确认能播的会话，包含手动操作时间。各线路以明确反馈、播放器报错、网关失败与超时总数为分母。画面推进信号单独计数，不等于正片成功。平台筛选只影响本机反馈，入口体检与平台无关。
         </p>
         <button id="resetReports">清除本机线路记录</button>
       </details>
@@ -350,10 +366,22 @@
       <h2>即将打开第三方解析页</h2>
       <p id="riskLine"></p>
       <p>
-        链接会提交给所选线路。开启自动换线时，超时后可能提交给其他线路。请勿提交含私人凭据的链接，也不要点击广告或输入账号信息。
+        链接会提交给所选线路。开启自动换线时，链接可能提交给其他线路。请勿提交含私人凭据的链接，也不要点击广告或输入账号信息。
       </p>
-      <label><input type="checkbox" id="allowSwitch" /> 加载超时自动换线（最多 3 次）</label>
-      <p class="hint">建议开启浏览器广告拦截。确认仅对本次页面会话有效。</p>
+      <label
+        ><input type="checkbox" id="allowSwitch" /> 页面超时或播放器明确报错时自动换线（最多 3 次）</label
+      >
+      <label><input id="allowTrial" type="checkbox" disabled /> 本次限时试播</label>
+      <p class="hint">
+        限时试播会在页面加载后等待 15
+        秒。如果没有播放信号，请点「确认能播」保留当前线路，否则会换线。普通跨域页面可能已在播放但没有回传。<a
+          class="bridge-link"
+          href="https://github.com/cloudy-one1/vip-video-parser-pro/tree/main/extension"
+          target="_blank"
+          rel="noopener noreferrer"
+          >了解可选播放检测扩展 ↗</a
+        >
+      </p>
       <div class="actions">
         <button data-close>取消</button><button id="acceptRisk" class="primary">继续解析</button>
       </div>

@@ -2,7 +2,7 @@
  * prefix 里可用 {url} 占位符表示视频链接的位置；
  * 不写占位符时，视频链接会编码后拼在接口地址末尾。
  * 清单来源：老默认线路 + 88lin/video_vip 维护的接口清单，
- * 经 tools/line_checker.py 深度体检筛选（2026-11-14，10/11 通过），
+ * 经 tools/line_checker.py 深度体检筛选（2026-11-14，当日 10/11 通过），
  * 按响应速度排序。解析站时效性差，失效后可在页面里编辑或删除。
  *
  * 除名记录：
@@ -25,9 +25,14 @@ window.DEFAULT_LINES = [
   { id: '8090g',      name: '8090解析',  prefix: 'https://www.8090g.cn/?url=',            up: '8090' },
   { id: 'txnp',       name: 'TXNQ解析',  prefix: 'https://bfq.txnp.cn/player?url=',       up: 'txnp' },
   { id: 'jx789',      name: '789解析',   prefix: 'https://jiexi.789jiexi.com/?url=',      up: '8090' },
-  { id: 'okjx',       name: 'OK解析',    prefix: 'https://okjx.cc/?url=',                 up: 'okjx' },
-  { id: 'fongmi',     name: 'FongMi',    prefix: 'https://json.fongmi.cc/web?url=',       up: 'fongmi' }
 ];
+
+// No successful daily entry check in 29 observations through 2026-12-30.
+// Only pristine legacy copies are retired. Local edits and subscriptions are independent.
+window.RETIRED_ROUTES = {
+  okjx: ['OK解析', 'https://okjx.cc/?url='],
+  fongmi: ['FongMi', 'https://json.fongmi.cc/web?url=']
+};
 
 /* 已除名的默认线路（内容政策/服务关停）：app.js 会在加载时自动清掉「未被用户改动过」的这些线 */
 window.REMOVED_DEFAULT_LINES = {
