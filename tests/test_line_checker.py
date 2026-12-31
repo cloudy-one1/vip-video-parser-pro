@@ -10,12 +10,17 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1] / "VIP视频解析Pro" / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from line_checker import badge_color, classify, daily_health, parse_config_lines, registrable  # noqa: E402
+from line_checker import badge_color, classify, daily_health, parse_config_lines, registrable, sample_history  # noqa: E402
 
 HOME = "https://jx.example.com/"
 
 
 class DailyHealthTests(unittest.TestCase):
+    def test_samples_do_not_count_missing_days_or_infrastructure_skips(self):
+        old = {"samples": {"2026-11-22": {"yutu": "failure"}, "2026-12-01": {"xinlang": "failure"}}}
+        result = sample_history("2026-12-02T01:00:00+08:00", old, {"jisu":"skipped","yutu":"success"})
+        self.assertEqual(result, {"2026-12-01":{"xinlang":"failure","yutu":"success"}})
+
     def test_utc_dates_and_replacement(self):
         old = {"daily": {"2026-11-30": {"x": "up"}, "2026-12-01": {"x": "down"},
                          "2026-12-30": {"x": "down"}}}
@@ -31,6 +36,10 @@ class DailyHealthTests(unittest.TestCase):
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_parked_even_if_http_200(self):
+        result, _ = classify(200, "Example", "This domain may be for sale.", HOME, HOME)
+        self.assertEqual(result, "down")
+
     def test_connection_failure(self):
         status, note = classify(0, "", "", HOME, HOME)
         self.assertEqual(status, "down")

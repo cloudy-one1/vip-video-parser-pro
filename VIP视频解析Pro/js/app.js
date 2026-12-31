@@ -157,6 +157,9 @@
         delete failMemo[id];
       }
       log.events = log.events.filter((e) => !stale.has(e.id));
+      for (const run of log.runs)
+        if (Array.isArray(run.stalledLines))
+          run.stalledLines = run.stalledLines.filter((id) => !stale.has(id));
       saveLog();
       LS.set(KEYS.failMemo, failMemo);
       LS.set(KEYS.lineStats, lineStats);
@@ -446,7 +449,14 @@
   /* ---------- 链接处理 ---------- */
   // normalizeUrl 已移至 js/lib/core.js（单测同源）
 
+  function availableLines(url, filter) {
+    const embed = engine.embed(url);
+    const extras = embed ? [embed] : filter ? engine.players.filter((p) => p.platform === filter) : [];
+    return [...lines, ...extras.filter((p) => !lines.some((l) => l.id === p.id))];
+  }
   function buildParseUrl(line, url) {
+    const embed = engine.embed(url);
+    if (embed && line.id === embed.id && !lines.includes(line)) return embed.target;
     if (line.prefix.includes('{url}')) {
       return line.prefix.replace('{url}', encodeURIComponent(url));
     }
@@ -526,7 +536,8 @@
     activeLineId = id;
     saveLines();
     renderLines();
-    const line = lines.find((l) => l.id === activeLineId);
+    const line = availableLines(currentUrl).find((l) => l.id === activeLineId);
+    if (!line) return;
     const st = statusOf(id);
     if (st.status === 'down') toast('提醒：最近体检未能连通该线路', 'error');
     else if (st.status === 'blocked') toast('提醒：该线路可能被人机验证拦截', 'error');
@@ -587,7 +598,7 @@
   function pruneLineStats() {
     let dirty = false;
     Object.keys(lineStats).forEach((id) => {
-      if (!directory.lines.some((l) => l.id === id)) {
+      if (!directory.lines.some((l) => l.id === id) && !engine.players.some((p) => p.id === id)) {
         delete lineStats[id];
         dirty = true;
       }
@@ -630,10 +641,10 @@
   function defaultRoute(line) {
     return window.DEFAULT_LINES.some((d) => d.id === line.id && d.prefix === line.prefix);
   }
-  function routeRows(url) {
-    const platform = platformOf(url),
+  function routeRows(url, filter) {
+    const platform = filter ?? (platformOf(url) || ''),
       now = Date.now();
-    return lines.map((line) => {
+    return availableLines(url, filter).map((line) => {
       const original = defaultRoute(line);
       const history = engine.trend(
         original ? window.LINES_STATUS?.daily : null,
@@ -647,25 +658,36 @@
         history.paused &&
         engine.fresh('tool', Date.parse(window.LINES_STATUS?.checkedAt), now) &&
         !(st.source === 'gateway' && state === 'up');
+      const candidate = !lines.includes(line) || line.trial === true;
+      const evidence = engine.pool(log.events, line.id, platform, now, candidate);
+      const recent = recentlyFailed(line.id);
+      const unavailable = paused || recent || ['down', 'blocked'].includes(state);
+      const tier = unavailable ? 'paused' : evidence.tier;
       return {
         id: line.id,
         name: line.name,
         state,
+        tier,
+        evidence,
+        trialOnly: evidence.tier === 'trial',
         history,
-        paused,
+        paused: paused || evidence.tier === 'paused',
         localMs,
         family: original
           ? familyOf(window.DEFAULT_LINES.find((d) => d.id === line.id))
           : originOf(line.prefix),
         valid: lib.valid(line.prefix) && !prefixPointsAtSelf(line.prefix),
-        recent: recentlyFailed(line.id),
+        recent,
         feedback: engine.feedback(log.events, line.id, platform, now, log.runs),
       };
     });
   }
   function choose(url, tried = [], previous, automatic = false) {
     const rows = routeRows(url);
-    if (!tried.length && explicitLine) return rows.find((r) => r.id === activeLineId);
+    if (!tried.length && explicitLine) {
+      const selected = rows.find((r) => r.id === activeLineId);
+      if (selected) return selected;
+    }
     const ranked = engine.rank(rows, tried, previous);
     // Only an explicit pick or a manual switch may retry a known failed provider.
     return automatic || !tried.length ? engine.automatic(ranked) : ranked[0];
@@ -678,6 +700,15 @@
     if (!visible) return;
     const row = choose(url, [], library.history.find((x) => x.url === url)?.lineId);
     const title = platformOf(url) || '播放页';
+    const embed = engine.embed(url);
+    $('#embedBtn').hidden = !embed;
+    if (embed) {
+      $('#embedBtn').textContent = '试用' + embed.name;
+      $('#embedBtn').onclick = () => {
+        accepted = false;
+        play(url, { manualId: embed.id });
+      };
+    }
     const why = !row
       ? '暂无推荐，请手动选线'
       : explicitLine
@@ -688,12 +719,17 @@
             ? '本机响应 ' + row.localMs + ' ms'
             : STATUS_META[row.state]?.label;
     $('#recText').textContent =
-      title + ' · ' + (row ? (explicitLine ? '已选 ' : '推荐 ') + row.name + ' · ' : '') + why;
+      title +
+      ' · ' +
+      (row
+        ? (explicitLine ? '已选 ' : '推荐 ') + row.name + ' · ' + engine.tierNames[row.tier] + ' · '
+        : '') +
+      why;
   }
 
   function renderHealth() {
     const platform = $('#feedbackPlatform').value;
-    const rows = routeRows(null);
+    const rows = routeRows(null, platform);
     const matching = (e) => !platform || e.platform === platform;
     $('#healthTime').textContent = snapshotLabel() + ' · 趋势按 UTC 日期统计';
     $('#probeBtn').disabled = checking;
@@ -702,6 +738,14 @@
     const runs = log.runs.filter(matching),
       events = log.events.filter(matching);
     const m = engine.metrics(runs);
+    $('#poolCounts').replaceChildren(
+      ...Object.entries(engine.tierNames).map(([tier, label]) =>
+        el('span', label + ' ' + rows.filter((r) => r.tier === tier).length, 'tier-' + tier)
+      )
+    );
+    $('#poolHint').textContent = platform
+      ? '仅同平台记录参与升降。官方播放器仅匹配含视频 ID 的链接。'
+      : '选择平台查看专用播放器和分级。未选平台时显示通用线路的基础分级。';
     const availability = engine.coverage(rows, events);
     $('#coverage').textContent =
       '可推荐 ' +
@@ -714,6 +758,26 @@
       (availability.confirmed < 2
         ? '。建议验证至少两组不同上游，必要时在设置中补充可信线路。'
         : '。分组仅供参考。');
+    const priorities = [...new Set([...log.runs, ...log.events].map((r) => r.platform).filter(Boolean))];
+    $('#platformCoverage').replaceChildren(
+      ...priorities.map((name) => {
+        const scoped = routeRows(null, name);
+        const groups = new Set(
+          scoped
+            .filter((r) => r.tier === 'core' || (r.tier === 'backup' && r.evidence.wins > 0))
+            .map((r) => r.family)
+        );
+        const item = button(
+          name + ' · 稳定 ' + groups.size + ' 组',
+          () => {
+            $('#feedbackPlatform').value = name;
+            renderHealth();
+          },
+          groups.size >= 2 ? 'tier-core' : 'tier-trial'
+        );
+        return item;
+      })
+    );
     const signals = runs.filter((r) => Number.isFinite(r.frameMs));
     $('#mediaSample').textContent =
       '收到画面推进信号 ' +
@@ -770,11 +834,8 @@
         const name = el('span', null, 'health-name');
         name.append(
           el('b', r.name),
-          el(
-            'small',
-            r.paused ? '暂停推荐' : STATUS_META[r.state]?.label,
-            'state-' + (r.paused ? 'down' : r.state)
-          )
+          el('span', engine.tierNames[r.tier], 'pool-label tier-' + r.tier),
+          el('small', STATUS_META[r.state]?.label, 'state-' + (r.paused ? 'down' : r.state))
         );
         const bars = el('span', null, 'days');
         for (const day of h.days) {
@@ -805,7 +866,12 @@
         info.append(
           el(
             'div',
-            source +
+            '连续稳定确认 ' +
+              r.evidence.wins +
+              ' 次 · 7 天内连续失败 ' +
+              r.evidence.streak +
+              ' 次 · ' +
+              source +
               (r.paused ? ' · 连续 3 天未连通，暂停推荐' : '') +
               (r.recent ? ' · 近期失败，自动换线会跳过' : '')
           ),
@@ -839,7 +905,10 @@
   $('#feedbackPlatform').onchange = renderHealth;
   $('#healthBtn').onclick = () => {
     const filter = $('#feedbackPlatform');
-    const platforms = new Set([...log.runs, ...log.events].map((x) => x.platform).filter(Boolean));
+    const platforms = new Set([
+      ...window.PLATFORMS.map((p) => p.name),
+      ...[...log.runs, ...log.events].map((x) => x.platform).filter(Boolean),
+    ]);
     filter.replaceChildren(new Option('全部平台', ''), ...[...platforms].map((p) => new Option(p, p)));
     renderHealth();
     $('#health').showModal();
@@ -888,11 +957,16 @@
     const r = s.run.record,
       now = performance.now();
     if (s.signal === 'frames' || s.signal === 'stalled') {
+      if (s.signal === 'frames' && signal === 'frames' && now - s.observedAt <= 6500) {
+        s.continuous = (s.continuous || 0) + now - s.observedAt;
+        if (s.continuous >= 30000 && s.vote) stable(s, 'frames');
+      } else s.continuous = 0;
       const key = s.signal === 'frames' ? 'watchMs' : 'stallMs';
       r[key] = (r[key] || 0) + Math.round(Math.min(6500, now - s.observedAt));
     }
     if (signal === 'stalled' && s.signal !== signal) {
       r.stalls = (r.stalls || 0) + 1;
+      s.continuous = 0;
       r.stalledLines ??= [];
       if (!r.stalledLines.includes(s.lineId)) r.stalledLines.push(s.lineId);
       // Include the detection window in the stall, not in playback.
@@ -1001,6 +1075,7 @@
   }
   function clearWatch(s) {
     clearTimeout(s.timer);
+    clearInterval(s.stabilityTimer);
     clearInterval(s.tick);
     if (s.signal) trackSignal(s, null);
     s.unwatch?.();
@@ -1096,6 +1171,7 @@
     const s = session;
     clearWatch(s);
     s.attempt.kind = kind;
+    $('#stableBtn').hidden = true;
     const idle = $('#player').cloneNode(false);
     idle.removeAttribute('src');
     idle.removeAttribute('srcdoc');
@@ -1103,6 +1179,18 @@
     $('#playerLoading').hidden = true;
     $('#playStatus').textContent = labels[kind];
   }
+  function stable(s, source) {
+    if (session !== s || !s.vote || s.vote.stable || s.attempt.kind !== 'ok') return;
+    s.vote.stable = source;
+    clearInterval(s.stabilityTimer);
+    $('#stableBtn').hidden = true;
+    $('#playStatus').textContent = '已确认稳定播放';
+    saveLog();
+    renderLines();
+  }
+  $('#stableBtn').onclick = () => {
+    if (session?.vote && !$('#stableBtn').hidden) stable(session, 'manual');
+  };
   function finishAttempt(s, kind) {
     if (session !== s || !s?.run || !['loading', 'loaded', 'ok'].includes(s.attempt.kind)) return;
     const ok = kind === 'ok';
@@ -1131,7 +1219,27 @@
       stopAttempt(kind);
       markFail(s.lineId);
     }
-    log.events.push({ id: s.lineId, kind, at, platform });
+    const event = { id: s.lineId, kind, at, platform, runAt: s.run.record.at };
+    log.events.push(event);
+    if (ok) {
+      s.vote = event;
+      s.continuous = 0;
+      let seconds = 0;
+      s.stabilityTimer = setInterval(() => {
+        if (session !== s || event.stable || s.attempt.kind !== 'ok')
+          return clearInterval(s.stabilityTimer);
+        if (
+          document.hidden ||
+          document.querySelector('dialog[open]') ||
+          ['inactive', 'stalled'].includes(s.signal)
+        )
+          return;
+        if (++seconds >= 30) {
+          clearInterval(s.stabilityTimer);
+          $('#stableBtn').hidden = false;
+        }
+      }, 1000);
+    }
     saveLog();
     bumpStat(s.lineId, ok ? 'ok' : 'fail', platform, { bad: !ok && !autoFailure });
     reportGateway(s.lineId, ok, platform);
@@ -1505,6 +1613,12 @@
   }
 
   // Replace the iframe on every attempt. Events from stale documents never update this session.
+  $('#externalHls').onclose = () => {
+    $('#externalPreview').removeAttribute('src');
+    $('#externalProvider').disabled = false;
+    $('#externalPreview').hidden = true;
+    $('#openExternalHls').hidden = false;
+  };
   function closePlayer() {
     if (!session) return;
     clearWatch(session);
@@ -1533,8 +1647,14 @@
     const prev = library.history.find((x) => x.url === url);
     const base = { ...(prev || {}), ...opts.item };
     const repeat = !own && opts.skipHistory && session?.run;
-    const pick = own ? null : repeat ? { id: activeLineId } : choose(url, [], base.lineId);
-    const line = lines.find((x) => x.id === pick?.id);
+    const pick = own
+      ? null
+      : repeat
+        ? { id: activeLineId }
+        : opts.manualId
+          ? { id: opts.manualId }
+          : choose(url, [], base.lineId);
+    const line = availableLines(url).find((x) => x.id === pick?.id);
     if (!own && line && (!lib.valid(line.prefix) || prefixPointsAtSelf(line.prefix)))
       return toast('请检查线路地址', 'error');
     if (!own && !line) {
@@ -1574,6 +1694,7 @@
       : buildParseUrl(line, url);
     if (!own && (!lib.valid(target) || prefixPointsAtSelf(target))) return toast('请检查线路地址', 'error');
     dismissSearch();
+    if ($('#externalHls').open) $('#externalHls').close();
     if (session) clearWatch(session);
     let run, attempt;
     if (!own) {
@@ -1607,15 +1728,47 @@
     document.body.classList.add('watching');
     $('#nowPlaying').textContent = titleOf(item);
     $('#saveBtn').hidden = $('#shareBtn').hidden = $('#newTabBtn').hidden = !!file;
+    $('#externalHlsBtn').hidden = !own || !!file || !engine.publicHls(url);
+    $('#externalHlsBtn').onclick = () => {
+      if (session !== s || !engine.publicHls(url)) return;
+      $('#externalHlsHost').textContent = new URL(url).hostname;
+      const options = engine.hlsPlayers.map((p, i) => {
+        const status = engine.sampleStatus(window.LINES_STATUS?.samples, p.id, Date.now());
+        const option = new Option(p.name + ' · ' + new URL(p.prefix).hostname + ' · ' + status, i);
+        option.disabled = status === '暂停';
+        return option;
+      });
+      $('#externalProvider').replaceChildren(...options);
+      $('#externalProvider').selectedIndex = options.findIndex((o) => !o.disabled);
+      $('#openExternalHls').disabled = $('#externalProvider').selectedIndex < 0;
+      $('#externalHls').showModal();
+      $('#openExternalHls').onclick = () => {
+        if (
+          session !== s ||
+          $('#externalProvider').selectedIndex < 0 ||
+          $('#externalProvider').selectedOptions[0].disabled
+        )
+          return;
+        $('#player').contentWindow.postMessage({ type: 'vvpro:pause' }, '*');
+        const provider = engine.hlsPlayers[$('#externalProvider').selectedIndex];
+        $('#externalProvider').disabled = true;
+        $('#externalPreview').src = provider.prefix + (provider.encode ? encodeURIComponent(url) : url);
+        $('#externalPreview').hidden = false;
+        $('#openExternalHls').hidden = true;
+      };
+    };
     $('#playSourceBadge').textContent = file ? '本地' : own ? '直连' : line.name;
     $('#lineActions').hidden = own;
     $('#routePanel').hidden = own;
     if (!own) {
       $('#liveLine').replaceChildren(
-        ...lines.map((l) => new Option(l.name, l.id, false, l.id === line.id))
+        ...routeRows(url).map(
+          (l) => new Option(l.name + ' · ' + engine.tierNames[l.tier], l.id, false, l.id === line.id)
+        )
       );
       $('#liveLine').onchange = (e) => selectLine(e.target.value);
     }
+    $('#stableBtn').hidden = true;
     $('#goodLineBtn').disabled = true;
     $('#badLineBtn').disabled = false;
     $('#playStatus').textContent = '正在加载…';

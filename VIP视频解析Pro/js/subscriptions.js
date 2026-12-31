@@ -88,6 +88,7 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
 
   function showPlan(title, plan) {
     pending = plan;
+    $('#trialImport').hidden = !plan.changes.some((x) => ['add', 'update'].includes(x.kind));
     message('');
     $('#sourceMain').hidden = true;
     $('#sourcePreview').hidden = false;
@@ -264,6 +265,10 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
     $('#newLineName').value = line?.name || '';
     $('#newLinePrefix').value = line?.prefix || '';
     $('#newLineGroup').value = line?.group || '';
+    $('#newLineTrial').checked = !line || !!line.trial;
+    $('#newLinePrefix').oninput = () => {
+      if (line && $('#newLinePrefix').value !== line.prefix) $('#newLineTrial').checked = true;
+    };
     $('#editHint').textContent =
       (line?.source ? '保存修改后，订阅更新将保留本机版本。' : '') +
       '用 {url} 指定链接位置，省略时会追加在接口末尾。';
@@ -280,7 +285,7 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
           throw Error('接口已存在，请修改地址');
         if (line && name === line.name && prefix === line.prefix && group === (line.group || ''))
           return $('#lineEdit').close();
-        const item = { ...(line || { id: uid() }), name, group, prefix };
+        const item = { ...(line || { id: uid() }), name, group, prefix, trial: $('#newLineTrial').checked };
         if (line?.source) item.local = true;
         const lines = line ? state.lines.map((x) => (x === line ? item : x)) : [...state.lines, item];
         $('#groupFilter').value = '';
@@ -345,6 +350,7 @@ window.mountSubscriptions = function ({ $, el, button, getState, commit, manage,
         line.local ? '本机修改' : '',
         line.group,
         line.disabled ? '已停用' : '',
+        line.trial ? '需稳定验证' : '',
       ].filter(Boolean);
       text.append(el('strong', line.name), el('small', meta.join(' · ')), el('code', line.prefix));
       const actions = el('div', null, 'row');

@@ -27,6 +27,7 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -56,7 +57,7 @@ CF_MARKERS = [
 # 疑似停放/过期/劫持页的特征
 PARKING_KEYWORDS = [
     "域名出售", "域名过期", "域名续费", "已到期",
-    "domain for sale", "domain is for sale", "buy this domain",
+    "domain for sale", "domain is for sale", "domain may be for sale", "buy this domain",
     "parked", "expired domain", "account suspended",
 ]
 # 站长主动关停的告别页特征(2026-11-15 实测:爱豆/HLS 同款告别页,页面 200 但服务已停)
@@ -375,6 +376,23 @@ def write_trend_svg(path: Path, history) -> bool:
     return True
 
 
+def sample_history(checked_at, previous, outcomes):
+    """Keep only controlled playback outcomes, never infer success from HTTP."""
+    day = datetime.fromisoformat(checked_at.replace("Z", "+00:00")).astimezone(timezone.utc).date()
+    old = previous.get("samples", {}) if isinstance(previous, dict) else {}
+    history = {}
+    for i in reversed(range(7)):
+        key = (day - timedelta(days=i)).isoformat()
+        row = old.get(key) if isinstance(old, dict) else None
+        if isinstance(row, dict):
+            history[key] = {k: v for k, v in row.items() if k in ("yutu", "xinlang", "jisu") and v in ("success", "failure")}
+    for name in ("yutu", "xinlang", "jisu"):
+        value = outcomes.get(name)
+        if value in ("success", "failure"):
+            history.setdefault(day.isoformat(), {})[name] = value
+    return history
+
+
 def daily_health(snapshot, previous=None):
     """Keep one observation per UTC day. Missing checks are never counted as failures."""
     today = datetime.fromisoformat(snapshot["checkedAt"].replace("Z", "+00:00")).astimezone(timezone.utc).date()
@@ -434,6 +452,8 @@ def main():
     except (OSError, ValueError):
         previous = None
     snapshot["daily"] = daily_health(snapshot, previous)
+    outcomes = {name: os.getenv("VVPRO_SAMPLE_" + name.upper()) for name in ("yutu", "xinlang", "jisu")}
+    snapshot["samples"] = sample_history(snapshot["checkedAt"], previous, outcomes)
     (out / "lines-status.json").write_text(
         json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
     )

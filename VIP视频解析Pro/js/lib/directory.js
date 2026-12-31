@@ -154,11 +154,17 @@
         if (old) {
           if (old.prefix === item.prefix && old.name === item.name && (old.group || '') === item.group)
             continue;
-          const next = { ...old, name: item.name, prefix: item.prefix, group: item.group };
+          const next = {
+            ...old,
+            name: item.name,
+            prefix: item.prefix,
+            group: item.group,
+            trial: old.prefix !== item.prefix || !!old.trial,
+          };
           lines[i] = next;
           report('update', old, next);
         } else {
-          const next = { ...values, id: newId(), ...(feed ? { source: feed.id, key } : {}) };
+          const next = { ...values, trial: true, id: newId(), ...(feed ? { source: feed.id, key } : {}) };
           lines.push(next);
           report('add', null, next);
         }

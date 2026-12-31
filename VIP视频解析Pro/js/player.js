@@ -336,6 +336,12 @@ button:focus-visible,label:focus-within,select:focus-visible{outline:2px solid #
       touch = null;
     };
     document.onpointermove = showTools;
+    window.addEventListener('message', (event) => {
+      if (event.source === parent && event.data?.type === 'vvpro:pause') {
+        wantsPlay = false;
+        media.pause();
+      }
+    });
     if (params.has('file')) {
       window.addEventListener('message', (e) => {
         if (e.source === parent && e.data?.localVideo instanceof File && !src) {

@@ -96,11 +96,108 @@
       return { ok, count, matched, timeouts, score: Math.max(0, (positive + 1) / (total + 2) - penalty) };
     }
 
+    // Only IDs from recognized public page formats go to a platform embed.
+    // Never forward a page's query string, hash or a user-supplied host.
+    const players = [
+      { id: 'official-bili', platform: '哔哩哔哩', prefix: 'https://player.bilibili.com/player.html?' },
+      { id: 'official-qq', platform: '腾讯视频', prefix: 'https://v.qq.com/txp/iframe/player.html?vid=' },
+      { id: 'official-youku', platform: '优酷', prefix: 'https://player.youku.com/embed/' },
+    ].map((p) => ({ ...p, name: p.platform + '官方播放器', candidate: true }));
+    function embed(url) {
+      let u;
+      try {
+        u = new URL(url);
+      } catch {
+        return null;
+      }
+      if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port) return null;
+      const host = u.hostname,
+        path = u.pathname;
+      let match;
+      const make = (i, value) => ({ ...players[i], target: players[i].prefix + value });
+      if (
+        /^(?:www\.|m\.)?bilibili\.com$/.test(host) &&
+        (match = path.match(/^\/video\/(BV[0-9A-Za-z]{10}|av[1-9]\d{0,15})\/?$/))
+      ) {
+        const p = u.searchParams.get('p');
+        if (p !== null && !/^[1-9]\d{0,4}$/.test(p)) return null;
+        const id = match[1];
+        return make(
+          0,
+          (id.startsWith('BV') ? 'bvid=' + id : 'aid=' + id.slice(2)) + (p ? '&p=' + p : '') + '&autoplay=0'
+        );
+      }
+      if (
+        host === 'v.qq.com' &&
+        (match = path.match(/^\/x\/(?:cover\/[a-zA-Z0-9]+|page)\/([a-zA-Z0-9]{11})\.html$/))
+      )
+        return make(1, match[1]);
+      if (
+        host === 'v.youku.com' &&
+        (match = path.match(/^\/v_show\/id_([A-Za-z0-9_-]{6,64}={0,2})\.html$/))
+      )
+        return make(2, match[1]);
+      return null;
+    }
+    const hlsPlayers = [
+      { id: 'yutu', name: '玉兔', prefix: 'https://yutujx.com/?url=', encode: true },
+      { id: 'xinlang', name: '新浪解析', prefix: 'https://www.xinlangjiexi.com/m3u8/?url=' },
+      { id: 'jisu', name: '极速解析', prefix: 'https://jisuzyjx.com/play/?url=' },
+    ];
+    function sampleStatus(samples, id, now) {
+      const days = Array.from(
+        { length: 4 },
+        (_, i) => samples?.[new Date(now - i * DAY).toISOString().slice(0, 10)]?.[id]
+      );
+      // The daily workflow may not have run yet today. Never bridge a missing day.
+      if (!days[0]) days.shift();
+      if (days.slice(0, 3).every((value) => value === 'failure')) return '暂停';
+      return days[0] === 'success' ? '样片通过' : days[0] === 'failure' ? '样片未通过' : '暂无样片记录';
+    }
+    function publicHls(url) {
+      try {
+        const u = new URL(url);
+        return (
+          u.protocol === 'https:' &&
+          !/[?&#]/.test(url) &&
+          !u.search &&
+          !u.hash &&
+          !u.port &&
+          !u.username &&
+          !u.password &&
+          /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(u.hostname) &&
+          !/\.(?:local|localhost|internal|lan|home|arpa)$/i.test(u.hostname) &&
+          /\.m3u8$/i.test(u.pathname)
+        );
+      } catch {
+        return false;
+      }
+    }
+    const tierNames = { core: '核心', backup: '备用', trial: '待验证', paused: '暂停' };
+    function pool(events, id, platform, now, candidate = false) {
+      const outcomes = events
+        .filter(
+          (e) => e.id === id && (e.platform || '') === platform && e.at <= now && now - e.at < 30 * DAY
+        )
+        .sort((a, b) => b.at - a.at);
+      const recent = outcomes.filter((e) => now - e.at < 7 * DAY);
+      // A page load or a manual skip never creates an outcome.
+      const failed = recent.findIndex((e) => e.kind === 'ok');
+      const streak = failed < 0 ? recent.length : failed;
+      const wins = new Set();
+      for (const e of outcomes) {
+        if (e.kind !== 'ok') break;
+        if (['frames', 'manual'].includes(e.stable) && Number.isFinite(e.runAt)) wins.add(e.runAt);
+      }
+      const tier =
+        streak >= 3 ? 'paused' : wins.size >= 2 ? 'core' : candidate && !wins.size ? 'trial' : 'backup';
+      return { tier, streak, wins: wins.size };
+    }
     function rank(rows, tried = [], previous) {
       const seen = new Set(tried);
       const families = new Set(rows.filter((r) => seen.has(r.id)).map((r) => r.family));
       return rows
-        .filter((r) => !seen.has(r.id) && !r.paused && r.valid)
+        .filter((r) => !seen.has(r.id) && !r.paused && r.valid && r.tier !== 'trial' && !r.trialOnly)
         .map((r) => {
           const localSpeed =
             r.state === 'up' && r.localMs > 0 ? 0.05 * Math.max(0, 1 - r.localMs / 2000) : 0;
@@ -118,6 +215,7 @@
             Number(a.weak) - Number(b.weak) ||
             Number(a.recent) - Number(b.recent) ||
             Number(a.repeat) - Number(b.repeat) ||
+            Number(b.tier === 'core') - Number(a.tier === 'core') ||
             b.score - a.score
         );
     }
@@ -148,6 +246,23 @@
         confirmed: count(candidates.filter((r) => latest.get(r.id)?.kind === 'ok')),
       };
     }
-    return { trend, feedback, rank, metrics, DAY, health, fresh, automatic, coverage };
+    return {
+      trend,
+      feedback,
+      rank,
+      metrics,
+      DAY,
+      health,
+      fresh,
+      automatic,
+      coverage,
+      embed,
+      players,
+      pool,
+      tierNames,
+      publicHls,
+      hlsPlayers,
+      sampleStatus,
+    };
   })()
 );

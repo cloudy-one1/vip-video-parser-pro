@@ -163,6 +163,19 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     assert "确认能播 1 次" in p.inner_text("#healthSample")
     assert "播放器报错 1 次" in p.inner_text("#mediaSample")
     p.close()
+    p, t = run(ctx, video)
+    frames_seen(p)
+    p.click("#goodLineBtn")
+    p.wait_for_function(
+        "JSON.parse(localStorage.getItem('vvpro.routeLog')).events.at(-1)?.stable==='frames'",
+        timeout=42000,
+    )
+    assert len(log(p)["events"]) == 1 and log(p)["runs"][0]["watchMs"] >= 30000
+    print(
+        "Confirmed stable through repeated real frame signals",
+        log(p)["runs"][0]["watchMs"],
+    )
+    p.close()
     p, t = run(ctx, "<h1>Unavailable</h1>", trial=True)
     # An unrelated parent message cannot confirm play or force a switch.
     p.evaluate(

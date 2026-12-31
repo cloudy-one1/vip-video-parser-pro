@@ -72,7 +72,8 @@
             <input id="localFile" type="file" accept="video/*" hidden />
           </div>
           <div id="recommendation" class="recommend" hidden>
-            <span id="recText" role="status"></span><button id="pickLineBtn">更换</button>
+            <span id="recText" role="status"></span><button id="embedBtn" hidden></button
+            ><button id="pickLineBtn">更换</button>
           </div>
         </div>
         <section id="parseSection" hidden>
@@ -151,11 +152,15 @@
           <span id="playSourceBadge"></span><span id="playStatus" role="status"></span>
           <div id="lineActions" class="actions" hidden>
             <select id="liveLine" aria-label="切换线路"></select
-            ><button id="goodLineBtn">确认能播</button><button id="badLineBtn">这条不行</button
-            ><button id="switchLineBtn">换线</button><button id="autoSwitchBtn">自动换线</button>
+            ><button id="goodLineBtn">确认能播</button
+            ><button id="stableBtn" hidden>确认已稳定播放 30 秒</button
+            ><button id="badLineBtn">这条不行</button><button id="switchLineBtn">换线</button
+            ><button id="autoSwitchBtn">自动换线</button>
           </div>
           <div class="actions">
-            <button id="reloadBtn">重新加载</button><button id="newTabBtn">新窗口</button>
+            <button id="reloadBtn">重新加载</button
+            ><button id="externalHlsBtn" hidden>试用备用播放器</button
+            ><button id="newTabBtn">新窗口</button>
           </div>
         </div>
         <div id="routePanel" hidden>
@@ -209,7 +214,7 @@
       </section>
     </main>
     <footer class="container row">
-      <span>VIP 视频解析 Pro　/　2.4</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
+      <span>VIP 视频解析 Pro　/　2.5</span><span>仅播放有权访问的内容，第三方服务可能包含广告。</span>
     </footer>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="row">
@@ -222,6 +227,30 @@
         <button data-issue="stall">播放卡顿</button><button data-issue="ads">广告过多</button>
         <button data-issue="wrong">内容不符</button>
       </div>
+    </dialog>
+    <dialog id="externalHls" aria-labelledby="externalTitle">
+      <div class="row">
+        <h2 id="externalTitle">第三方 HLS 播放器</h2>
+        <button data-close>返回内置播放器</button>
+      </div>
+      <label
+        >备用播放器
+        <select id="externalProvider"></select
+      ></label>
+      <p class="hint">
+        仅用于可公开分享的授权视频。继续将把来自
+        <b id="externalHlsHost"></b>
+        的完整直链发送给所选站点。请勿发送私人链接或含访问凭据的路径。第三方可能展示广告，无法续播。
+      </p>
+      <button id="openExternalHls">发送公开链接并试播</button>
+      <iframe
+        id="externalPreview"
+        title="第三方 HLS 试播"
+        sandbox="allow-scripts allow-same-origin"
+        allow="autoplay; fullscreen"
+        referrerpolicy="no-referrer"
+        hidden
+      ></iframe>
     </dialog>
     <dialog id="health" aria-labelledby="healthTitle">
       <div class="row">
@@ -239,6 +268,12 @@
           <option value="">全部平台</option>
         </select>
       </div>
+      <div id="poolCounts"></div>
+      <p class="hint">
+        确认能播后，再连续播放 30 秒可验证稳定性。没有扩展信号时，请手动确认。两次不同播放验证后优先推荐。
+      </p>
+      <div id="poolHint" class="hint"></div>
+      <div id="platformCoverage"></div>
       <div class="hint" id="coverage"></div>
       <div class="hint" id="mediaSample"></div>
       <div class="hint" id="qualitySample"></div>
@@ -319,6 +354,9 @@
       <div id="sourcePreview" hidden>
         <h3 id="planTitle"></h3>
         <div id="planSummary"></div>
+        <p id="trialImport" class="hint">
+          新增和更换地址的线路先进入待验证池，手动试播并确认稳定后才会自动推荐。
+        </p>
         <ul id="planList"></ul>
         <p class="hint" id="planNote"></p>
         <div class="actions">
@@ -342,6 +380,7 @@
             placeholder="https://example.org/play?url={url}"
         /></label>
         <label>分组<input id="newLineGroup" maxlength="30" placeholder="选填" /></label>
+        <label><input id="newLineTrial" type="checkbox" /> 先手动试播，验证稳定后再推荐</label>
         <p class="hint" id="editHint"></p>
         <div role="alert" id="editError"></div>
         <button type="submit" class="primary">保存线路</button>

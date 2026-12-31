@@ -14,7 +14,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  samples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      yutu: ${{ steps.yutu.outcome }}
+      xinlang: ${{ steps.xinlang.outcome }}
+      jisu: ${{ steps.jisu.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 准备独立的样片测试环境
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - id: yutu
+        name: 玉兔 · 无声样片
+        continue-on-error: true
+        run: python tests/hls_provider_probe.py yutujx.com
+      - id: xinlang
+        name: 新浪解析 · 无声样片
+        continue-on-error: true
+        run: python tests/hls_provider_probe.py www.xinlangjiexi.com
+      - id: jisu
+        name: 极速解析 · 无声样片
+        continue-on-error: true
+        run: python tests/hls_provider_probe.py jisuzyjx.com
+
   check:
+    needs: samples
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: 检出仓库
@@ -42,6 +78,10 @@ jobs:
 
       # 海外 runner 的 HTTP-only 体检(口径见 README「自动体检」一节)
       - name: 线路体检(HTTP-only)
+        env:
+          VVPRO_SAMPLE_YUTU: ${{ needs.samples.outputs.yutu }}
+          VVPRO_SAMPLE_XINLANG: ${{ needs.samples.outputs.xinlang }}
+          VVPRO_SAMPLE_JISU: ${{ needs.samples.outputs.jisu }}
         run: |
           python "VIP视频解析Pro/tools/line_checker.py" \
             --no-browser --timeout 12 \

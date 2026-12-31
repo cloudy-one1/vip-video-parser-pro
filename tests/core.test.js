@@ -410,3 +410,98 @@ test('长卡顿短期影响同平台排序，保留用户反馈计数', () => {
   assert.strictEqual(rate('Q', 0).score, 0.5);
   assert.strictEqual(rate('P', 7).score, 0.5);
 });
+
+test('官方播放器仅转换白名单内的播放页和视频编号', () => {
+  assert.equal(
+    routes.embed('https://www.bilibili.com/video/BV1ptxuzjEM7/?p=2&secret=x').target,
+    'https://player.bilibili.com/player.html?bvid=BV1ptxuzjEM7&p=2&autoplay=0'
+  );
+  assert.equal(
+    routes.embed('https://v.youku.com/v_show/id_XMTg4ODE3NDYwOA==.html#foo').target,
+    'https://player.youku.com/embed/XMTg4ODE3NDYwOA=='
+  );
+  assert.equal(
+    routes.embed('https://v.qq.com/x/page/p0841bviac9.html?private=1').target,
+    'https://v.qq.com/txp/iframe/player.html?vid=p0841bviac9'
+  );
+  for (const url of [
+    'https://v.qq.com.evil.test/x/page/p0841bviac9.html',
+    'https://v.qq.com/x/cover/example.html',
+    'https://www.bilibili.com/video/av1?p=0',
+    'https://x@v.qq.com/x/page/p0841bviac9.html',
+    'https://b23.tv/x',
+    'https://example.org/?url=v.youku.com',
+  ])
+    assert.equal(routes.embed(url), null);
+});
+
+test('待验证升级需要两次独立稳定记录才进入核心，期间失败重置连续记录', () => {
+  const now = 100 * routes.DAY;
+  const outcome = (kind, offset, runAt, platform = '腾讯视频') => ({
+    id: 'a',
+    kind,
+    platform,
+    at: now - offset,
+    stable: kind === 'ok' ? 'frames' : undefined,
+    runAt,
+  });
+  const classify = (events) => routes.pool(events, 'a', '腾讯视频', now, true).tier;
+  const a = outcome('ok', 50, 1),
+    b = outcome('ok', 30, 2);
+  assert.equal(classify([]), 'trial');
+  assert.equal(classify([{ ...a, stable: null }]), 'trial');
+  assert.equal(classify([a, { ...b, runAt: 1 }]), 'backup');
+  assert.equal(classify([a, { ...b, platform: '优酷' }]), 'backup');
+  assert.equal(classify([a, b]), 'core');
+  assert.equal(classify([a, b, outcome('mediaError', 20, 2)]), 'trial');
+  assert.equal(classify([a, outcome('black', 40, 1), b]), 'backup');
+  assert.equal(classify([outcome('ok', 31 * routes.DAY, 3)]), 'trial');
+  const failures = [1, 2, 3].map((i) => outcome('timeout', i, i));
+  assert.equal(classify(failures), 'paused');
+  assert.equal(classify([...failures, outcome('ok', 0, 4)]), 'backup');
+  assert.equal(classify(failures.map((e) => ({ ...e, at: e.at - 7 * routes.DAY }))), 'trial');
+});
+
+test('新地址隔离，优先不同上游，核心优先于备用', () => {
+  const row = (id, family, tier) => ({ id, family, tier, valid: true, feedback: { score: 0.5 } });
+  const list = [
+    row('x', 'x', 'trial'),
+    row('a', 'a', 'backup'),
+    row('b', 'b', 'core'),
+    row('c', 'b', 'core'),
+  ];
+  assert.deepEqual(
+    routes.rank(list).map((x) => x.id),
+    ['b', 'c', 'a']
+  );
+  assert.deepEqual(
+    routes.rank(list, ['b']).map((x) => x.id),
+    ['a', 'c']
+  );
+  assert.equal(routes.automatic(routes.rank([list[0]])), undefined);
+});
+test('HLS 备用播放器不接收有查询参数的链接及常见本机地址', () => {
+  assert.equal(routes.publicHls('https://cdn.example.org/live.m3u8'), true);
+  for (const url of [
+    'https://cdn.example.org/live.m3u8?key=q',
+    'https://cdn.example.org/a.m3u8#token',
+    'https://127.0.0.1/test.m3u8',
+    'https://lan.local/a.m3u8',
+    'http://cdn.example.org/demo.m3u8',
+    'https://user@example.org/demo.m3u8',
+  ])
+    assert.equal(routes.publicHls(url), false);
+});
+
+test('样片连败暂停，缺测不连算，最新通过恢复', () => {
+  const now = Date.parse('2026-12-30T12:00:00Z');
+  const samples = Object.fromEntries([27, 28, 29].map((n) => ['2026-12-' + n, { yutu: 'failure' }]));
+  const status = () => routes.sampleStatus(samples, 'yutu', now);
+  assert.equal(status(), '暂停');
+  samples['2026-12-30'] = { yutu: 'success' };
+  assert.equal(status(), '样片通过');
+  delete samples['2026-12-29'];
+  samples['2026-12-30'] = { yutu: 'failure' };
+  assert.equal(status(), '样片未通过');
+  assert.equal(routes.sampleStatus(samples, 'yutu', now + 2 * routes.DAY), '暂无样片记录');
+});

@@ -558,7 +558,7 @@ dialog {
   overflow: hidden;
   align-self: flex-start;
 }
-iframe,
+#player,
 #playerLoading {
   position: absolute;
   inset: 0;
@@ -1543,4 +1543,55 @@ footer span {
   #blackSwitch {
     width: 100%;
   }
+}
+
+#poolCounts,
+#platformCoverage {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+#poolCounts span,
+#platformCoverage button,
+.pool-label {
+  border-radius: 6px;
+  background: #1c2a40;
+  font-size: 12px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.pool-label {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 1px 5px;
+}
+.tier-core,
+#platformCoverage .tier-core {
+  color: #62e5cb;
+}
+.tier-backup {
+  color: #b4c9f9;
+}
+.tier-trial,
+#platformCoverage .tier-trial {
+  color: #f3ca89;
+}
+.tier-paused {
+  color: #f49da7;
+}
+#externalHls {
+  width: min(900px, 95vw);
+}
+#externalProvider {
+  max-width: 100%;
+  margin: 10px 0;
+}
+#externalPreview {
+  width: 100%;
+  aspect-ratio: 16/9;
+  border: 0;
+}
+#recommendation {
+  flex-wrap: wrap;
 }
