@@ -242,6 +242,8 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     )
     assert len(frames) == 1 and log(p)["runs"][0]["interrupted"] == 1
     assert not log(p)["runs"][0].get("recovered")
+    # 未开启自动换线:报错只记录,播放页不被卸载
+    assert p.frame_locator("#player").locator("video").count() == 1
     print(
         "Video frame signal prevented timed switching without claiming manual success"
     )
@@ -294,6 +296,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         "document.querySelector('#playStatus').textContent.includes('播放器报错')"
     )
     assert len(frames) == 1
+    assert p.frame_locator("#player").locator("video").count() == 1
     p.close()
     p, t = run(ctx, "<h1>Unavailable</h1>")
     p.wait_for_timeout(9200)

@@ -26,6 +26,21 @@ test('normalizeUrl: 非 http(s) 协议拒绝', () => {
   assert.strictEqual(core.normalizeUrl('javascript:alert(1)'), null);
   assert.strictEqual(core.normalizeUrl('ftp://example.com/x'), null);
 });
+test('normalizeUrl: 带点号的片名不当成网址', () => {
+  // 场景式发布名、组合名、版本号:末段不是常见顶级域,交给搜索
+  for (const title of ['The.Walking.Dead', 'Dr.Stone', 'S.H.E', '2.0']) {
+    assert.strictEqual(core.normalizeUrl(title), null, title);
+  }
+});
+test('normalizeUrl: 裸主机名仍按链接处理', () => {
+  assert.strictEqual(core.normalizeUrl('example.com'), 'https://example.com/');
+  assert.strictEqual(core.normalizeUrl('www.iqiyi.com'), 'https://www.iqiyi.com/');
+  assert.strictEqual(core.normalizeUrl('m.bilibili.com'), 'https://m.bilibili.com/');
+  assert.strictEqual(core.normalizeUrl('jx.lxyy.club'), 'https://jx.lxyy.club/');
+  assert.strictEqual(core.normalizeUrl('1.2.3.4:8080/x'), 'https://1.2.3.4:8080/x');
+  // 带路径的输入即使是冷门后缀也按链接处理
+  assert.strictEqual(core.normalizeUrl('player.example/m3u8'), 'https://player.example/m3u8');
+});
 
 /* ---------- parseEpisodes ---------- */
 test('parseEpisodes: 优选 m3u8 直链更多的组(非凡 share页坑)', () => {
@@ -61,6 +76,13 @@ test('parseEpisodes: 过滤非 http 项', () => {
 test('parseEpisodes: 空输入返回空数组', () => {
   assert.deepStrictEqual(core.parseEpisodes(''), []);
   assert.deepStrictEqual(core.parseEpisodes(null), []);
+});
+test('parseEpisodes: 地址里的 $ 不被当作分隔符截断', () => {
+  const eps = core.parseEpisodes('第1集$https://cdn.example/a$b.m3u8#https://cdn.example/c$d.m3u8');
+  assert.strictEqual(eps.length, 2);
+  assert.strictEqual(eps[0].name, '第1集');
+  assert.strictEqual(eps[0].url, 'https://cdn.example/a$b.m3u8');
+  assert.strictEqual(eps[1].url, 'https://cdn.example/c$d.m3u8');
 });
 
 /* ---------- rankCloudResults ---------- */
@@ -493,11 +515,11 @@ test('HLS 备用播放器不接收有查询参数的链接及常见本机地址'
     assert.equal(routes.publicHls(url), false);
 });
 
-test('样片连败暂停，缺测不连算，最新通过恢复', () => {
+test('样片连败只标记不禁用，缺测不连算，最新通过恢复', () => {
   const now = Date.parse('2026-12-30T12:00:00Z');
   const samples = Object.fromEntries([27, 28, 29].map((n) => ['2026-12-' + n, { yutu: 'failure' }]));
   const status = () => routes.sampleStatus(samples, 'yutu', now);
-  assert.equal(status(), '暂停');
+  assert.equal(status(), '连续未通过');
   samples['2026-12-30'] = { yutu: 'success' };
   assert.equal(status(), '样片通过');
   delete samples['2026-12-29'];
@@ -625,4 +647,102 @@ test('导入范围不随意扩大，变更后重新验证，导出保留平台�
   const edited = planFeed(data, [{ ...candidate, platforms: ['爱奇艺'] }]).state.lines.at(-1);
   assert.equal(edited.trial, true);
   assert.deepEqual(edited.platforms, ['爱奇艺']);
+});
+
+/* ---------- catalog.js(云搜索请求与缓存) ----------
+ * 模块经 window.VVPRO_CORE / VideoLibrary / CLOUD 取依赖,这里搭最小的浏览器环境。
+ * 模块只加载一次,所以带着 1.x 的旧缓存键加载,后面的用例顺带验证它们会被清掉。 */
+const makeStorage = (initial = {}) => {
+  const map = new Map(Object.entries(initial));
+  const writes = [];
+  return {
+    writes,
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => {
+      writes.push(k);
+      map.set(k, String(v));
+    },
+    removeItem: (k) => map.delete(k),
+  };
+};
+const bytesOf = (obj) => new TextEncoder().encode(JSON.stringify(obj));
+const respond = (chunks) => ({
+  ok: true,
+  headers: { get: () => null },
+  body: {
+    getReader() {
+      let i = 0;
+      return {
+        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
+        cancel: async () => {},
+      };
+    },
+  },
+});
+const legacy = makeStorage({ 'vvpro.cloudCache': JSON.stringify({ 狂飙: { t: 1, v: [] } }) });
+global.localStorage = legacy;
+global.window = {
+  VVPRO_CORE: core,
+  VideoLibrary: library,
+  CLOUD: {
+    SOURCES: [
+      { id: 's1', name: '源一', protocol: 'cms', search: 'https://s1.test/api?wd=', detail: 'https://s1.test/api?ids=' },
+    ],
+    PROXIES: [(u) => u],
+    TIMEOUT: 4000,
+    CACHE_TTL: 6 * 3600e3,
+  },
+};
+require('../VIP视频解析Pro/js/lib/catalog.js');
+const catalog = global.window.Catalog;
+const runSearch = async (q) => {
+  let last;
+  await new Promise((resolve) =>
+    catalog.search(q, (state) => {
+      last = state;
+      if (!state.pending) resolve();
+    })
+  );
+  // 搜索收尾时的 flush 在微任务里,等一拍再看落盘结果
+  await new Promise((resolve) => setImmediate(resolve));
+  return last;
+};
+
+test('catalog: 超过体积上限的响应按来源失败处理,不写缓存', async () => {
+  const big = new Uint8Array(1.5 * 1024 * 1024);
+  global.fetch = async () => respond([big, big]);
+  const state = await runSearch('某片');
+  assert.equal(state.failed, state.total);
+  assert.equal(state.items.length, 0);
+  assert.equal(legacy.writes.length, 0);
+});
+
+test('catalog: 一次搜索只在收尾时落盘,旧版扁平缓存键被清掉', async () => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    vod_id: String(i + 1),
+    vod_name: '剧 ' + (i + 1),
+    vod_pic: '',
+    vod_play_url: '第1集$https://cdn.test/' + (i + 1) + '/1.m3u8#第2集$https://cdn.test/' + (i + 1) + '/2.m3u8',
+  }));
+  global.fetch = async () => respond([bytesOf({ list: rows })]);
+  const state = await runSearch('剧');
+  assert.equal(state.failed, 0);
+  // 30 条结果:详情只缓存前 24 条,展示列表排序后截到 12 条(既有行为)
+  assert.ok(state.items.length > 0 && state.items.length <= 12);
+  // 24 条详情 + 1 份搜索结果:以前是 25 次整份重写,现在每条来源收尾一次
+  const cacheWrites = legacy.writes.filter((k) => k === 'vvpro.cloudCache');
+  assert.equal(cacheWrites.length, 2);
+  const stored = JSON.parse(legacy.getItem('vvpro.cloudCache'));
+  assert.deepEqual(Object.keys(stored).sort(), ['detail', 'search']);
+  assert.equal(Object.keys(stored.detail).length, 24);
+  assert.equal(Object.keys(stored.search).length, 1);
+  // 命中缓存后不再发请求
+  let hits = 0;
+  global.fetch = async () => {
+    hits++;
+    return respond([bytesOf({ list: rows })]);
+  };
+  const cached = await runSearch('剧');
+  assert.equal(cached.cached, true);
+  assert.equal(hits, 0);
 });

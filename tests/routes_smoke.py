@@ -162,18 +162,47 @@ with sync_playwright() as pw:
     assert len(set(requests)) == len(requests) == 4
     assert "上限" in page.inner_text("#routeNote")
     assert [e["kind"] for e in log()["events"]].count("timeout") == 4
+    # 达到上限后的第 4 次超时只记录、不卸载页面,并给出手动换线入口
+    assert page.locator("#player").get_attribute("src")
+    assert page.is_visible("#loadingSwitchBtn")
     click("switchLineBtn")
     requests_seen(5)
     click("stopLineBtn")
     page.evaluate("window.deadline()")
     page.wait_for_timeout(200)
     assert len(requests) == 5
+    assert not page.locator("#player").get_attribute("src")
     assert "已停止" in page.inner_text("#routeTrail")
     assert "https://" not in json.dumps(log())
     click("closePlayerBtn")
     click("healthBtn")
     print("Controlled sessions:", log()["runs"])
     assert "25%" in page.inner_text("#healthMetrics")
+    page.click("#health [data-close]")
+    # 关闭自动换线后,超时同样只记录、不卸载页面;页面随后加载成功仍可确认能播
+    begin("toggle")
+    loaded()
+    click("autoSwitchBtn")
+    click("closePlayerBtn")
+    before = len(log()["events"])
+    target = len(requests) + 1
+    begin("late-hang")
+    requests_seen(target)
+    count = len(requests)
+    page.evaluate("window.deadline()")
+    assert len(requests) == count
+    assert page.locator("#player").get_attribute("src")
+    assert "加载较慢" in page.inner_text("#loadingMsg")
+    assert page.is_visible("#loadingSwitchBtn")
+    assert [e["kind"] for e in log()["events"]][before:] == ["timeout"]
+    pending.pop().fulfill(content_type="text/html", body="<p>Late frame</p>")
+    loaded()
+    assert page.is_hidden("#loadingSwitchBtn")
+    click("goodLineBtn")
+    assert [e["kind"] for e in log()["events"]][before:] == ["timeout", "ok"]
+    print("Timeout without auto-switch keeps the page and allows late confirmation")
+    click("closePlayerBtn")
+    click("healthBtn")
     page.on("dialog", lambda d: d.accept())
     page.click("#health > details summary")
     click("resetReports")

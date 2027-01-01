@@ -151,7 +151,8 @@
       );
       // The daily workflow may not have run yet today. Never bridge a missing day.
       if (!days[0]) days.shift();
-      if (days.slice(0, 3).every((value) => value === 'failure')) return '暂停';
+      // 只作提示、不禁用:样片在海外服务器上测,未通过不代表用户本地不可用。
+      if (days.slice(0, 3).every((value) => value === 'failure')) return '连续未通过';
       return days[0] === 'success' ? '样片通过' : days[0] === 'failure' ? '样片未通过' : '暂无样片记录';
     }
     function publicHls(url) {

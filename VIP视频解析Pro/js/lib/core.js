@@ -10,12 +10,28 @@
   'use strict';
 
   /* ---------- 链接处理 ---------- */
+  // 裸主机名(不带路径)只有常见顶级域、www./m. 开头或 IPv4 才算链接。
+  // 否则「The.Walking.Dead」「S.H.E」「2.0」这类带点号的片名会被当成网址送去解析。
+  const COMMON_TLDS = new Set(
+    (
+      'com net org cn cc io tv me co info biz xyz top vip site online tech app dev pro link live club fun art one icu store shop work team group ltd ink red wiki name mobi edu gov hk tw jp kr uk de fr ru in us ai sh cd lc'
+    ).split(' ')
+  );
+  function looksLikeHost(host) {
+    const labels = host.toLowerCase().split('.');
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return true;
+    if (labels[0] === 'www' || labels[0] === 'm') return true;
+    return COMMON_TLDS.has(labels[labels.length - 1]);
+  }
   function normalizeUrl(raw) {
     let url = (raw || '').trim();
     if (!url) return null;
     // 没写协议时，形如域名的自动补 https://
     if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
-      if (!/^[\w-]+(\.[\w-]+)+(:\d+)?(\/|\?|#|$)/i.test(url)) return null;
+      const m = /^([\w-]+(?:\.[\w-]+)+)(:\d+)?([/?#]|$)/i.exec(url);
+      if (!m) return null;
+      // 带路径、查询或片段的按链接处理;纯「a.b」形态要像主机名才行
+      if (!m[3] && !looksLikeHost(m[1])) return null;
       url = 'https://' + url;
     }
     try {
@@ -34,11 +50,13 @@
     String(playUrl || '').split('$$$').forEach(g => {
       const eps = [];
       g.split('#').forEach(seg => {
-        const p = seg.split('$');
-        const url = (p[1] || p[0] || '').trim();
+        const text = seg.trim();
+        // 只在第一个 $ 处分割:后面的 $ 可能属于签名地址;裸链接整体视为地址
+        const sep = /^https?:\/\//i.test(text) ? -1 : text.indexOf('$');
+        let name = sep > 0 ? text.slice(0, sep).trim() : '';
+        const url = (sep >= 0 ? text.slice(sep + 1) : text).trim();
         if (!/^https?:\/\//i.test(url)) return;
         // 有「集名$url」形态才用集名;裸链接不再拿 URL 当按钮文字,按组内序号命名
-        let name = (p.length > 1 && p[0]) ? p[0].trim() : '';
         if (!name) name = '第' + (eps.length + 1) + '集';
         eps.push({ name: name, url: url });
       });

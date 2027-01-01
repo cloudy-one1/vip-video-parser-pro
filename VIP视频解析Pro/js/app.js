@@ -439,7 +439,7 @@
       if (epoch !== gatewayEpoch || rec?.id !== line.id || rec.status !== 'down') return;
       if (frameLoaded || activeLineId !== line.id || !autoSwitch) return; // 已加载成功,别折腾
       if (currentUrl !== url) return; // 用户已换视频
-      if (session === attempt && $('#gateway').checked) finishAttempt(attempt, 'preflight');
+      if (session === attempt && $('#gateway').checked) finishAttempt(attempt, 'preflight', !willAutoSwitch(attempt));
     } catch (e) {
       /* 网关不在或超时,静默 */
     }
@@ -1052,7 +1052,8 @@
       }
       if (signal === 'media-error') {
         if ($('#report').open) $('#report').close();
-        finishAttempt(s, 'mediaError');
+        // 不会自动换线时不卸载页面:报错的也可能是贴片广告,画面可能自行恢复。
+        finishAttempt(s, 'mediaError', !willAutoSwitch(s));
         return;
       }
       if (signal !== 'frames' && !s.frames) return;
@@ -1147,6 +1148,8 @@
           : '画面已停滞至少 5 秒。可等待恢复或手动换线，跨站无法续播。';
     else if (s.signal === 'inactive') text.textContent = '暂停、拖动、结束或页面不可见时不计卡顿。';
     else if (!loaded) text.textContent = labels[s.attempt.kind];
+    else if (s.mediaError && !(autoSwitch && s.run.trial && !limit))
+      text.textContent = '播放器报告媒体错误。画面可能自行恢复，也可以手动换线。';
     else if (s.frames) text.textContent = '检测到视频帧在推进，已停止计时。请核对是否为正片。';
     else if (autoSwitch && s.run.trial && !limit)
       text.textContent =
@@ -1200,6 +1203,9 @@
         (next.weak || next.recent ? '仅可手动尝试 · ' : '下一条推荐 · ') +
         next.name;
   }
+  // 这次失败之后会不会真的自动换线?不会的话就保留当前页面,交给用户决定。
+  const willAutoSwitch = (s) =>
+    autoSwitch && s.run.automatic < AUTO_SWITCH_MAX && !!nextCandidate(s, true);
   function switchLine(automatic = false) {
     const s = session;
     if (!s?.run) return;
@@ -1236,7 +1242,9 @@
   $('#stableBtn').onclick = () => {
     if (session?.vote && !$('#stableBtn').hidden) stable(session, 'manual');
   };
-  function finishAttempt(s, kind) {
+  // keep=true:失败照常记录,但不卸载当前页面——超时的页面可能只是慢,
+  // 报错的可能是贴片广告;没有自动换线可接手时留给用户判断。
+  function finishAttempt(s, kind, keep = false) {
     if (session !== s || !s?.run || !['loading', 'loaded', 'ok'].includes(s.attempt.kind)) return;
     const ok = kind === 'ok';
     const autoFailure =
@@ -1261,7 +1269,10 @@
           switches: s.run.switches,
         });
     } else {
-      stopAttempt(kind);
+      if (keep) {
+        if (kind === 'mediaError') s.mediaError = true;
+        $('#playStatus').textContent = labels[kind] + ' · 可继续等待或手动换线';
+      } else stopAttempt(kind);
       markFail(s.lineId);
     }
     const event = { id: s.lineId, kind, at, platform, runAt: s.run.record.at };
@@ -1354,8 +1365,16 @@
   try {
     library = lib.read(LS.get(libraryKey, null), LS.get(KEYS.history, []));
   } catch {
+    // 读不出来的原始数据先留一份副本:空库一旦写入就会把它覆盖掉
+    const brokenKey = libraryKey + '.broken-' + Date.now();
+    try {
+      const raw = localStorage.getItem(libraryKey);
+      if (raw !== null) localStorage.setItem(brokenKey, raw);
+    } catch {
+      /* 隐私模式下放弃 */
+    }
     library = lib.read(null, LS.get(KEYS.history, []));
-    toast('片库格式异常，请从备份恢复', 'error');
+    toast('片库格式异常，已保留原始数据副本，请从备份恢复', 'error');
   }
   let session = null,
     view = 'home',
@@ -1570,6 +1589,8 @@
   function browse(next) {
     closePlayer();
     dismissSearch();
+    // 离开搜索后清掉旧关键词:否则从追剧打开剧集再点「返回」,会重跑一次过期的搜索
+    lastSearch = '';
     view = next;
     $('#home').hidden = view !== 'home';
     $('#historySearch').value = '';
@@ -1822,21 +1843,16 @@
       $('#externalHlsHost').textContent = new URL(url).hostname;
       const options = engine.hlsPlayers.map((p, i) => {
         const status = engine.sampleStatus(window.LINES_STATUS?.samples, p.id, Date.now());
-        const option = new Option(p.name + ' · ' + new URL(p.prefix).hostname + ' · ' + status, i);
-        option.disabled = status === '暂停';
-        return option;
+        return new Option(p.name + ' · ' + new URL(p.prefix).hostname + ' · ' + status, i);
       });
       $('#externalProvider').replaceChildren(...options);
-      $('#externalProvider').selectedIndex = options.findIndex((o) => !o.disabled);
-      $('#openExternalHls').disabled = $('#externalProvider').selectedIndex < 0;
+      // 样片体检在海外服务器上做,未通过不代表本地不可用:只作提示,不禁用;优先选样片通过的。
+      const passed = options.findIndex((o) => o.text.endsWith('样片通过'));
+      $('#externalProvider').selectedIndex = passed >= 0 ? passed : 0;
+      $('#openExternalHls').disabled = false;
       $('#externalHls').showModal();
       $('#openExternalHls').onclick = () => {
-        if (
-          session !== s ||
-          $('#externalProvider').selectedIndex < 0 ||
-          $('#externalProvider').selectedOptions[0].disabled
-        )
-          return;
+        if (session !== s || $('#externalProvider').selectedIndex < 0) return;
         $('#player').contentWindow.postMessage({ type: 'vvpro:pause' }, '*');
         const provider = engine.hlsPlayers[$('#externalProvider').selectedIndex];
         $('#externalProvider').disabled = true;
@@ -1907,7 +1923,13 @@
       $('#loadingMsg').textContent = '加载超时，请重试';
       if (own) return;
       if ($('#report').open) $('#report').close();
-      finishAttempt(s, 'timeout');
+      // 不会自动换线时不卸载页面:它可能只是慢,继续加载并给出手动换线入口。
+      const keep = !willAutoSwitch(s);
+      if (keep) {
+        $('#loadingMsg').textContent = '加载较慢，可继续等待或换一条线路试试';
+        $('#loadingSwitchBtn').hidden = false;
+      }
+      finishAttempt(s, 'timeout', keep);
     }, 8000);
     if (!own && gatewayOn && autoSwitch && !repeat && defaultRoute(line)) gatewayPreflight(url, line, s);
     if (!own) record(s);

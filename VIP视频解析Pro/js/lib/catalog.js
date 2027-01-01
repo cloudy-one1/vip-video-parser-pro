@@ -18,7 +18,13 @@
       return fallback;
     }
   };
-  let cache = get(cacheKey, {});
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  // 只认 search/detail 两张表;1.x 的扁平键(如「狂飙」)不再保留,免得永远清不掉
+  const stored = get(cacheKey, {});
+  let cache = {
+    search: isObj(stored?.search) ? stored.search : {},
+    detail: isObj(stored?.detail) ? stored.detail : {},
+  };
   let preferred = get('vvpro.proxyIdx', 0) | 0;
   let session;
   function cancel() {
@@ -29,8 +35,8 @@
     session = new AbortController();
     return session.signal;
   }
+  let dirty = false;
   function prune() {
-    if (typeof cache !== 'object' || Array.isArray(cache)) cache = {};
     for (const kind of ['search', 'detail']) {
       cache[kind] = Object.fromEntries(
         Object.entries(cache[kind] || {})
@@ -45,17 +51,52 @@
     const hit = cache[kind][key];
     return hit && Date.now() - hit.t < config.CACHE_TTL ? hit.v : null;
   }
+  // 一次搜索会给几十条结果写详情:先改内存、标记脏位,结束时 flush 一次,
+  // 不再每条都把整个缓存序列化重写一遍(手机上会卡)。
   function save(kind, key, v) {
     cache[kind] = { ...cache[kind], [key]: { t: Date.now(), v } };
+    dirty = true;
+  }
+  function flush() {
+    if (!dirty) return;
+    dirty = false;
     prune();
     put(cacheKey, cache);
   }
   function clear() {
     cancel();
     cache = { search: {}, detail: {} };
+    dirty = false;
     put(cacheKey, cache);
   }
   const keyOf = (c) => c.src + ':' + c.id;
+  // 单个来源的响应上限(苹果CMS 的 list 通常只有几十 KB);超限按失败处理,换下一条代理。
+  const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+  async function readJson(response) {
+    const length = Number(response.headers.get('content-length'));
+    if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) throw Error('响应过大');
+    if (!response.body?.getReader) return response.json();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) {
+        reader.cancel().catch(() => {});
+        throw Error('响应过大');
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
   async function request(url, signal) {
     const start = preferred;
     const deadline = Date.now() + 15000;
@@ -73,7 +114,7 @@
           referrerPolicy: 'no-referrer',
         });
         if (!r.ok) continue;
-        const data = await r.json();
+        const data = await readJson(r);
         if (!Array.isArray(data?.list)) continue;
         preferred = i;
         put('vvpro.proxyIdx', i);
@@ -96,7 +137,7 @@
   async function source(src, q, signal) {
     const rows = await request(src.search + encodeURIComponent(q), signal);
     if (signal.aborted) return [];
-    return rows
+    const items = rows
       .filter(Boolean)
       .slice(0, 24)
       .flatMap((x) => {
@@ -116,6 +157,8 @@
         }
         return [item];
       });
+    flush();
+    return items;
   }
   async function search(q, update, refresh = false) {
     const signal = reset();
@@ -144,7 +187,7 @@
         if (!pending && !failed && list.length) save('search', q, list);
         update({ items: rankCloudResults(list, q), pending, failed, total: config.SOURCES.length });
       })
-    );
+    ).finally(flush);
   }
   async function detail(cand, refresh = false) {
     const signal = reset();
@@ -156,7 +199,10 @@
     const rows = await request(src.detail + encodeURIComponent(cand.id), signal);
     if (!rows[0]) throw Error('未找到剧集信息');
     const out = info(rows[0]);
-    if (out.episodes.length && !signal.aborted) save('detail', key, out);
+    if (out.episodes.length && !signal.aborted) {
+      save('detail', key, out);
+      flush();
+    }
     return out;
   }
   window.Catalog = { search, detail, cancel, clear, keyOf };
