@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VIP视频解析 Pro · 解析页净化
 // @namespace    cloudy-one1/vip-video-parser-pro
-// @version      2.0.1
+// @version      2.0.2
 // @description  解析站净化引擎 v2：AdGuard 兼容语法的规则驱动微型 scriptlet 引擎。消弹窗、断属性、拒通知、藏广告位、断广告资源。机制经 REA 逆向 AdGuard 扩展引擎(tsurlfilter/agtree)蒸馏，代码为独立 MIT 实现。自动注入站内解析 iframe(含嵌套播放器域)。
 // @author       cloudy-one1
 // @match        *://*.lxyy.club/*
@@ -13,8 +13,9 @@
 // @match        *://*.8090g.cn/*
 // @match        *://*.txnp.cn/*
 // @match        *://*.789jiexi.com/*
-// @match        *://*.okjx.cc/*
-// @match        *://*.wsyzy.vip/*
+// @match        *://*.yutujx.com/*
+// @match        *://*.xinlangjiexi.com/*
+// @match        *://*.jisuzyjx.com/*
 // @match        https://cloudy-one1.github.io/vip-video-parser-pro/*
 // @run-at       document-start
 // @grant        none
@@ -40,7 +41,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.1';
+  var VERSION = '2.0.2';
 
   /* ---------- 站点联动：在我们自己的站点上只写激活标记 ---------- */
   if (location.hostname === 'cloudy-one1.github.io') {
@@ -80,12 +81,16 @@
   ];
 
   /* 广告资源域名关键词(断供用)。统计类(51.la/cloudflareinsights)刻意不拦。 */
-  var AD_SRC_PATTERNS = [
+  var AD_HOST_PATTERNS = [
     'googlesyndication', 'doubleclick', 'googletagservices',
     'popads', 'popcash', 'propellerads', 'propeller', 'clickadu', 'exoclick',
     'hilltopads', 'adskeeper', 'mgid', 'adsterra', 'adcash', 'adplexity',
     'trafficstars', 'juicyads', 'onclckds', 'rollernetwork', 'rollercdn',
-    'zeropark', 'bidvertiser', 'adservice', 'adserver', 'adsystem',
+    'zeropark', 'bidvertiser', 'adservice', 'adserver', 'adsystem'
+  ];
+
+  /* 广告资源路径关键词;只检查 pathname,不看查询参数和片段。 */
+  var AD_PATH_PATTERNS = [
     '/ads.js', '/ad.js', '/pagead/', 'popunder'
   ];
 
@@ -243,9 +248,17 @@
   }
   function isAdSrc(src) {
     if (!src) return false;
-    var s = String(src).toLowerCase();
-    for (var i = 0; i < AD_SRC_PATTERNS.length; i++) {
-      if (s.indexOf(AD_SRC_PATTERNS[i]) !== -1) return true;
+    var raw = String(src).trim();
+    if (!raw) return false;
+    var url;
+    try { url = new URL(raw, location.href); } catch (e) { return false; }
+    var host = url.hostname.toLowerCase();
+    var path = url.pathname.toLowerCase();
+    for (var i = 0; i < AD_HOST_PATTERNS.length; i++) {
+      if (host.indexOf(AD_HOST_PATTERNS[i]) !== -1) return true;
+    }
+    for (var j = 0; j < AD_PATH_PATTERNS.length; j++) {
+      if (path.indexOf(AD_PATH_PATTERNS[j]) !== -1) return true;
     }
     return false;
   }
@@ -326,14 +339,29 @@
 
   /* --- MutationObserver:动态广告断供(全站默认启用) --- */
   var mo = new MutationObserver(function (mutations) {
+    var candidates = new Set();
     for (var i = 0; i < mutations.length; i++) {
-      var added = mutations[i].addedNodes;
+      var mutation = mutations[i];
+      if (mutation.type === 'attributes') {
+        if (purgeAd(mutation.target) > 0) log('purged ad node(s)');
+        continue;
+      }
+      var added = mutation.addedNodes;
       for (var j = 0; j < added.length; j++) {
-        if (purgeAd(added[j]) > 0) log('purged ad node(s)');
+        if (added[j].nodeType === 1) candidates.add(added[j]);
       }
     }
+    // 同一批里只清扫最外层新增元素，嵌套插入不再反复查询整棵子树。
+    candidates.forEach(function (node) {
+      var parent = node.parentNode;
+      while (parent) {
+        if (candidates.has(parent)) return;
+        parent = parent.parentNode;
+      }
+      if (purgeAd(node) > 0) log('purged ad node(s)');
+    });
   });
-  mo.observe(document, { childList: true, subtree: true });
+  mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
 
   log('v' + VERSION, 'active on', host, '| scriptlets:', parsed.scriptlets.filter(function (r) { return hostMatches(host, r.domains); }).length, '| cosmetic:', sel.length);
 })();

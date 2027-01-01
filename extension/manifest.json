@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "VIP解析 Pro · 解析页净化",
-  "version": "2.4.0",
-  "description": "为 VIP 视频解析 Pro 的线路页提供广告过滤与可选的播放状态回传。",
+  "version": "2.7.1",
+  "description": "为 VIP 视频解析 Pro 的线路页与备用播放器提供广告过滤与可选的播放状态回传。",
+  "minimum_chrome_version": "111",
   "permissions": [
     "declarativeNetRequest"
   ],
@@ -16,8 +17,9 @@
     "*://*.8090g.cn/*",
     "*://*.txnp.cn/*",
     "*://*.789jiexi.com/*",
-    "*://*.okjx.cc/*",
-    "*://*.wsyzy.vip/*",
+    "*://*.yutujx.com/*",
+    "*://*.xinlangjiexi.com/*",
+    "*://*.jisuzyjx.com/*",
     "https://cloudy-one1.github.io/*"
   ],
   "declarative_net_request": {
@@ -41,11 +43,33 @@
         "*://*.8090g.cn/*",
         "*://*.txnp.cn/*",
         "*://*.789jiexi.com/*",
-        "*://*.okjx.cc/*",
-        "*://*.wsyzy.vip/*",
+        "*://*.yutujx.com/*",
+        "*://*.xinlangjiexi.com/*",
+        "*://*.jisuzyjx.com/*",
         "https://cloudy-one1.github.io/vip-video-parser-pro/*"
       ],
-      "js": ["content/engine.js", "content/playback.js"],
+      "js": ["content/engine.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.lxyy.club/*",
+        "*://*.aibox.eu.org/*",
+        "*://*.1ljx.com/*",
+        "*://*.maccms.xyz/*",
+        "*://*.im1907.top/*",
+        "*://*.yemu.xyz/*",
+        "*://*.8090g.cn/*",
+        "*://*.txnp.cn/*",
+        "*://*.789jiexi.com/*",
+        "*://*.yutujx.com/*",
+        "*://*.xinlangjiexi.com/*",
+        "*://*.jisuzyjx.com/*",
+        "https://cloudy-one1.github.io/vip-video-parser-pro/*"
+      ],
+      "js": ["content/playback.js"],
       "run_at": "document_start",
       "all_frames": true
     }
