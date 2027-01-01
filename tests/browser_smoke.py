@@ -101,6 +101,15 @@ with sync_playwright() as pw:
     )
     page.reload()
     check()
+    # 首页平台入口:从 PLATFORMS 渲染,新标签页打开官网,不经过本站
+    entries = page.evaluate(
+        "Array.from(document.querySelectorAll('#platformEntries a'),a=>[a.querySelector('b').textContent,a.target,a.rel,a.href])"
+    )
+    assert [e[0] for e in entries] == page.evaluate("window.PLATFORMS.map(p=>p.name)")
+    assert all(e[1] == "_blank" and "noopener" in e[2] for e in entries)
+    assert entries[0][3] == "https://v.qq.com/"
+    assert page.locator("#platformsTitle").is_visible()
+    print("platform entries rendered from config")
     search("https://example.org/next")
     assert page.locator("#risk").is_visible()
     click("acceptRisk")

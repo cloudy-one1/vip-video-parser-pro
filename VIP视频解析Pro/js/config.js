@@ -94,15 +94,18 @@ window.GATEWAY = {
 
 /* ========= 平台识别规则 =========
  * 用于在输入链接时显示来源平台徽标、给历史记录上色。
+ * home 是官网入口：首页「平台入口」按这张表渲染，点开新标签页进官网，
+ * 找到剧集后复制播放页地址再回来粘贴。入口域名必须落在 hosts 的识别范围内，
+ * 否则从入口复制回来的链接不会被认成该平台（tests/core.test.js 有校验）。
  */
 window.PLATFORMS = [
-  { name: '腾讯视频',  hosts: ['qq.com'],            color: '#ff6b35' },
-  { name: '爱奇艺',    hosts: ['iqiyi.com', 'iq.com'], color: '#00be06' },
-  { name: '优酷',      hosts: ['youku.com'],          color: '#1ba7ff' },
-  { name: '芒果TV',    hosts: ['mgtv.com'],           color: '#ff5f00' },
-  { name: '哔哩哔哩',  hosts: ['bilibili.com', 'b23.tv'], color: '#fb7299' },
-  { name: '搜狐视频',  hosts: ['tv.sohu.com'],        color: '#ffd11a' },
-  { name: '乐视视频',  hosts: ['le.com'],             color: '#e43b3b' },
-  { name: 'PPTV',      hosts: ['pptv.com'],           color: '#00b4ff' },
-  { name: '1905电影网', hosts: ['1905.com'],           color: '#d4a03c' }
+  { name: '腾讯视频',  hosts: ['qq.com'],            color: '#ff6b35', home: 'https://v.qq.com/' },
+  { name: '爱奇艺',    hosts: ['iqiyi.com', 'iq.com'], color: '#00be06', home: 'https://www.iqiyi.com/' },
+  { name: '优酷',      hosts: ['youku.com'],          color: '#1ba7ff', home: 'https://www.youku.com/' },
+  { name: '芒果TV',    hosts: ['mgtv.com'],           color: '#ff5f00', home: 'https://www.mgtv.com/' },
+  { name: '哔哩哔哩',  hosts: ['bilibili.com', 'b23.tv'], color: '#fb7299', home: 'https://www.bilibili.com/' },
+  { name: '搜狐视频',  hosts: ['tv.sohu.com'],        color: '#ffd11a', home: 'https://tv.sohu.com/' },
+  { name: '乐视视频',  hosts: ['le.com'],             color: '#e43b3b', home: 'https://www.le.com/' },
+  { name: 'PPTV',      hosts: ['pptv.com'],           color: '#00b4ff', home: 'https://www.pptv.com/' },
+  { name: '1905电影网', hosts: ['1905.com'],           color: '#d4a03c', home: 'https://www.1905.com/' }
 ];

@@ -1329,6 +1329,34 @@
     $('#autoSwitchBtn').classList.toggle('on', autoSwitch);
   }
 
+  /* ---------- 平台入口：标出能识别播放页链接的平台，并给出官网入口 ---------- */
+  // 清单来自 config.js 的 PLATFORMS，和链接识别同源；没有 https 入口的平台不渲染
+  function renderPlatformEntries() {
+    const list = $('#platformEntries');
+    if (!list) return;
+    const items = (window.PLATFORMS || [])
+      .filter((p) => /^https:\/\//i.test(p.home || ''))
+      .map((p) => {
+        let host = p.home;
+        try {
+          host = new URL(p.home).hostname.replace(/^www\./, '');
+        } catch (e) {}
+        const dot = el('i');
+        dot.setAttribute('aria-hidden', 'true');
+        dot.style.setProperty('--dot', p.color);
+        const a = el('a', null, 'platform-entry');
+        a.href = p.home;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = '在新标签页打开' + p.name + '官网';
+        a.append(dot, el('b', p.name), el('span', host));
+        const li = el('li');
+        li.append(a);
+        return li;
+      });
+    list.replaceChildren(...items);
+  }
+
   /* ---------- 线路管理 ---------- */
   function renderLineEditor() {
     if (!$('#linePanel').hidden) refreshEditor();
@@ -2167,6 +2195,7 @@
   renderAutoSwitch();
   renderParseMode();
   renderLines();
+  renderPlatformEntries();
   browse('home');
   applySnapshot(window.LINES_STATUS);
   if ($('#gateway').checked) pingGateway();

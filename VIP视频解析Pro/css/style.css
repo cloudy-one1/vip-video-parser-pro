@@ -1755,3 +1755,89 @@ footer span {
     padding: 6px;
   }
 }
+
+/* 平台入口：标出能识别播放页链接的平台，给出官网入口（hero 下方的独立面板） */
+.platforms {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 18px;
+  padding: 22px;
+  margin-top: 16px;
+}
+.platforms h2 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #dbe6f5;
+}
+.platforms p {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #97b5cc;
+}
+.platform-entries {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.platform-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border: 1px solid #293950;
+  border-radius: 999px;
+  background: #182235;
+  color: #dbe6f5;
+  font-size: 13px;
+  line-height: 1.3;
+  transition: 0.2s;
+}
+.platform-entry i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dot, var(--accent));
+}
+.platform-entry span {
+  color: #97b5cc;
+  font-size: 12px;
+}
+.platform-entry::after {
+  content: '↗';
+  color: #97b5cc;
+  font-size: 12px;
+}
+.platform-entry:hover,
+.platform-entry:focus-visible {
+  border-color: #377b79;
+  background: #153337;
+  color: var(--accent);
+}
+@media (max-width: 640px) {
+  .platforms {
+    padding: 16px;
+  }
+  .platforms h2 {
+    font-size: 14px;
+  }
+  .platforms p {
+    font-size: 12px;
+  }
+  .platform-entries {
+    gap: 6px;
+  }
+  .platform-entry {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  /* 手机上只留平台名，一行能放三个 */
+  .platform-entry span,
+  .platform-entry::after {
+    display: none;
+  }
+}

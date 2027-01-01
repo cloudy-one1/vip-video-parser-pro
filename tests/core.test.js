@@ -746,3 +746,23 @@ test('catalog: 一次搜索只在收尾时落盘,旧版扁平缓存键被清掉'
   assert.equal(cached.cached, true);
   assert.equal(hits, 0);
 });
+
+require('../VIP视频解析Pro/js/config.js');
+test('平台表: 每个平台都有 https 官网入口,入口域名落在识别规则内(首页入口与链接识别同源)', () => {
+  const platforms = global.window.PLATFORMS;
+  assert.ok(platforms.length >= 9);
+  const names = new Set();
+  for (const p of platforms) {
+    assert.ok(!names.has(p.name), '平台名重复: ' + p.name);
+    names.add(p.name);
+    const u = new URL(p.home);
+    assert.equal(u.protocol, 'https:', p.name);
+    assert.equal(u.username + u.password, '', p.name + ' 的入口不应带凭据');
+    // 从入口复制回来的播放页链接要能被本站认成该平台
+    assert.ok(
+      p.hosts.some((h) => u.hostname === h || u.hostname.endsWith('.' + h)),
+      p.name + ' 的入口 ' + u.hostname + ' 不在识别规则 ' + p.hosts + ' 内'
+    );
+    assert.match(p.color, /^#[0-9a-f]{6}$/i);
+  }
+});
