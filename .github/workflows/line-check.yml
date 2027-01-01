@@ -32,16 +32,16 @@ jobs:
       xinlang: ${{ steps.xinlang.outcome }}
       jisu: ${{ steps.jisu.outcome }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: 准备独立的样片测试环境
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          python -m pip install playwright pillow
+          python -m pip install playwright==1.66.1 pillow==13.0.0
           python -m playwright install --with-deps chromium
       - id: yutu
         name: 玉兔 · 无声样片
@@ -73,18 +73,19 @@ jobs:
     needs: samples
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: 准备 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       # 体检 HTTP-only 只需要 requests,不再拖 scrapling 浏览器全家桶(更快更稳)
       - name: 安装依赖(轻量)
-        run: pip install requests
+        run: pip install requests==2.32.5
 
       - name: 单元测试(体检归类 + 前端纯函数)
         run: |
@@ -113,6 +114,27 @@ jobs:
 
       - name: 输出运行摘要
         run: cat ".github/badges/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # 全挂兜底:runner/DNS 抖动会把所有线路一起判成 down,这种结果不能被提交成“新的事实”。
+      # 这里失败后,下面的“提交快照”按默认 if: success() 自动跳过,“失败告警”步骤会开/评论 issue。
+      - name: 快照护栏(没有任何线路可达则中止,不提交)
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          path = pathlib.Path("VIP视频解析Pro/js/lines-status.json")
+          try:
+              lines = json.loads(path.read_text(encoding="utf-8")).get("lines") or {}
+          except Exception as exc:
+              print(f"::error::快照读取失败,拒绝提交:{exc}")
+              sys.exit(1)
+          lines = {k: v for k, v in lines.items() if isinstance(v, dict)}
+          alive = sorted(k for k, v in lines.items() if v.get("status") in ("up", "blocked"))
+          print("各线路状态:", ", ".join(f"{k}={v.get('status')}" for k, v in lines.items()) or "(空)")
+          print("可用(up/blocked):", ", ".join(alive) or "(无)")
+          if not alive:
+              print("::error::本次体检没有任何线路处于 up/blocked,疑似 runner/DNS/网络故障,快照不予提交")
+              sys.exit(1)
+          PY
 
       - name: 提交快照
         run: |

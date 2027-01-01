@@ -18,9 +18,10 @@ concurrency:
 jobs:
   watchdog:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: 检查最近体检是否新鲜(72h)
         id: fresh

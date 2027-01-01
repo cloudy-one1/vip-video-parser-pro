@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """gateway 安全边界与生命周期单测:仅访问本机临时端口,不触发外部探测。"""
 
+import http.client
 import io
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -11,6 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
@@ -60,6 +63,7 @@ class GatewayHttpTests(unittest.TestCase):
         with gateway.LOCK:
             gateway.REPORTS.clear()
             gateway.BEST_CACHE.clear()
+            gateway.REPORT_STAMPS.clear()
 
     def setUp(self):
         gateway.Handler.allow_extra = frozenset()
@@ -74,6 +78,7 @@ class GatewayHttpTests(unittest.TestCase):
             gateway.STATE["checkedAt"] = None
             gateway.REPORTS.clear()
             gateway.BEST_CACHE.clear()
+            gateway.REPORT_STAMPS.clear()
         self.lines = gateway.line_checker.parse_config_lines(gateway.CONFIG_JS)
         self.line_id = self.lines[0]["id"]
         self.video_url = "https://video.invalid/watch?token=private"
@@ -98,6 +103,30 @@ class GatewayHttpTests(unittest.TestCase):
             return resp.status, data, response_headers
         finally:
             conn.close()
+
+    def raw_request(self, method, path, headers=None, body=b"", host=_MISSING,
+                    content_length=None, half_close=False):
+        """手工拼 HTTP/1.1 请求(Host 头、Content-Length 完全可控),返回 (status, 头字典, 响应体)。"""
+        host = "127.0.0.1:%d" % self.port if host is _MISSING else host
+        body = body or b""
+        lines = ["%s %s HTTP/1.1" % (method, path)]
+        if host is not None:
+            lines.append("Host: " + host)
+        for name, value in (headers or {}).items():
+            lines.append("%s: %s" % (name, value))
+        if body or content_length is not None:
+            lines.append("Content-Length: %d" % (len(body) if content_length is None else content_length))
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            sock.sendall(raw)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            resp = http.client.HTTPResponse(sock)
+            resp.begin()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            sock.close()
 
     def report(self, line_id, ok=True, platform="web"):
         return self.request(
@@ -366,6 +395,213 @@ class GatewayHttpTests(unittest.TestCase):
         self.assertIn(gateway.CLIENT_HEADER_VALUE, html)
         self.assertIn("textContent", html)
         self.assertNotIn("innerHTML", html)
+
+    # -- DNS 重绑定防护:Host 头 --
+    def test_foreign_or_missing_host_is_rejected_on_every_route(self):
+        port = self.port
+        probe_path = "/api/probe?" + urlencode({"url": self.video_url, "line": self.line_id})
+        body = json.dumps({"lineId": self.line_id, "ok": True}).encode("utf-8")
+        routes = (
+            ("GET", "/", None, {}),
+            ("GET", "/api/lines", None, {}),
+            ("GET", probe_path, None, CLIENT_HEADERS),
+            ("GET", "/api/best?url=" + self.video_url, None, CLIENT_HEADERS),
+            ("GET", "/nope", None, {}),
+            ("POST", "/api/report", body, CLIENT_HEADERS),
+            ("POST", "/nope", body, CLIENT_HEADERS),
+            ("OPTIONS", "/api/probe", None, {"Origin": "http://localhost"}),
+        )
+        bad_hosts = [
+            "evil.invalid:8787",                       # 重绑定域名
+            "127.0.0.1:%d" % (port + 1),               # 端口不对
+            "localhost", "[::1]", "127.0.0.1",          # 缺端口
+            "localhost.:%d" % port,                    # 尾点
+            "127.0.0.1.evil.invalid:%d" % port,        # 前缀伪造
+            "",                                        # 空 Host
+            None,                                      # 完全没有 Host 头
+        ]
+        for method, path, req_body, headers in routes:
+            for host in bad_hosts:
+                with self.subTest(method=method, path=path.split("?")[0], host=host):
+                    status, resp_headers, raw = self.raw_request(method, path, headers, req_body, host=host)
+                    self.assertEqual(status, 403)
+                    self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+                    self.assertNotIn("access-control-allow-origin", resp_headers)
+                    self.assertEqual(resp_headers.get("connection"), "close")
+        with gateway.LOCK:
+            self.assertEqual(gateway.REPORTS, {})     # 带伪造 Host 的回报没有入账
+
+    def test_exact_local_hosts_are_accepted_case_insensitively(self):
+        port = self.port
+        for host in ("127.0.0.1:%d" % port, "localhost:%d" % port, "LOCALHOST:%d" % port,
+                     "[::1]:%d" % port):
+            with self.subTest(host=host):
+                status, _, raw = self.raw_request("GET", "/api/lines", host=host)
+                self.assertEqual(status, 200)
+                self.assertIn('"lines"', raw.decode("utf-8"))
+        status, _, raw = self.raw_request("GET", "/", host="localhost:%d" % port)
+        self.assertEqual(status, 200)
+        self.assertIn("<!doctype html>", raw.decode("utf-8").lower())
+
+    def test_host_rejection_logs_exactly_one_line(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.raw_request("GET", "/api/lines", host="evil.invalid:8787")
+        logged = output.getvalue().strip().splitlines()
+        self.assertEqual(len(logged), 1)
+        self.assertIn("GET /api/lines 403", logged[0])
+        self.assertIn("Host 拒绝", logged[0])
+
+    def test_log_note_is_not_repeated_on_keepalive_connection(self):
+        """503 响应不关连接:同一条连接上的下一条请求不能串上上一条的“config.js 解析失败”备注。"""
+        probe_path = "/api/probe?" + urlencode({"url": self.video_url, "line": self.line_id})
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        output = io.StringIO()
+        try:
+            with redirect_stdout(output), mock.patch.object(
+                    gateway.line_checker, "parse_config_lines", side_effect=ValueError("bad")):
+                conn.request("GET", probe_path, headers=CLIENT_HEADERS)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 503)
+                resp.read()                                     # 读完响应体才能复用连接
+                conn.request("GET", "/api/lines")
+                self.assertEqual(conn.getresponse().status, 200)
+        finally:
+            conn.close()
+        logged = output.getvalue().strip().splitlines()
+        self.assertEqual(len(logged), 2)
+        self.assertIn("config.js 解析失败", logged[0])
+        self.assertNotIn("config.js", logged[1])
+
+    # -- /api/report:先鉴权、平台键封顶、滚动限流 --
+    def test_report_is_authenticated_before_reading_the_body(self):
+        body = json.dumps({"lineId": self.line_id, "ok": True}).encode("utf-8")
+        for headers in ({}, {gateway.CLIENT_HEADER: "wrong"}, {**CLIENT_HEADERS, "Origin": "null"}):
+            with self.subTest(headers=headers):
+                with mock.patch.object(gateway.Handler, "_read_body",
+                                       side_effect=AssertionError("未授权请求不能读请求体")) as read:
+                    status, data, resp_headers = self.request("POST", "/api/report", body, headers)
+                self.assertEqual(status, 403)
+                self.assertFalse(data["ok"])
+                self.assertEqual(resp_headers.get("connection"), "close")
+                read.assert_not_called()
+        with gateway.LOCK:
+            self.assertEqual(gateway.REPORTS, {})
+
+    def test_report_platform_keys_are_capped_per_line(self):
+        cap = gateway.MAX_REPORT_PLATFORMS
+        self.assertEqual(cap, 24)
+        for i in range(cap + 6):
+            self.assertEqual(self.report(self.line_id, True, "p%02d" % i)[0], 200)
+        rec = gateway.REPORTS[self.line_id]
+        self.assertEqual(len(rec["platforms"]), cap)        # 多出的键被忽略
+        self.assertEqual(rec["ok"], cap + 6)                # 全局计数不受影响
+        self.assertEqual(self.report(self.line_id, False, "p05")[0], 200)   # 已存在的键继续累计
+        self.assertEqual(rec["platforms"]["p05"], {"ok": 1, "fail": 1})
+        self.assertEqual(self.report(self.line_id, True, "p29")[0], 200)    # 多出的键仍被忽略
+        self.assertNotIn("p29", rec["platforms"])
+        self.assertEqual(rec["ok"] + rec["fail"], cap + 8)
+        other = self.lines[1]["id"]                          # 平台名仍按 24 字符截断
+        self.assertEqual(self.report(other, True, "x" * 40)[0], 200)
+        self.assertEqual(list(gateway.REPORTS[other]["platforms"]), ["x" * 24])
+
+    def test_report_rate_limit_counts_only_accepted_reports(self):
+        self.assertEqual((gateway.REPORT_RATE_LIMIT, gateway.REPORT_RATE_WINDOW), (120, 60))
+        with mock.patch.object(gateway, "REPORT_RATE_LIMIT", 3):
+            for _ in range(5):   # 校验失败的回报不占额度
+                self.assertEqual(self.report("unknown-line", True)[0], 400)
+            for _ in range(3):
+                self.assertEqual(self.report(self.line_id, True)[0], 200)
+            status, data, headers = self.report(self.line_id, True)
+            self.assertEqual(status, 429)
+            self.assertFalse(data["ok"])
+            self.assertTrue(1 <= int(headers["retry-after"]) <= gateway.REPORT_RATE_WINDOW)
+            with gateway.LOCK:
+                self.assertEqual(gateway.REPORTS[self.line_id]["ok"], 3)
+            with gateway.LOCK:   # 窗口滚过去后恢复放行
+                for i in range(len(gateway.REPORT_STAMPS)):
+                    gateway.REPORT_STAMPS[i] -= gateway.REPORT_RATE_WINDOW + 1
+            self.assertEqual(self.report(self.line_id, True)[0], 200)
+
+    # -- config.js 坏掉时不掐连接 --
+    def test_bad_config_returns_5xx_json_and_keeps_previous_lines(self):
+        probe_path = "/api/probe?" + urlencode({"url": self.video_url, "line": self.line_id})
+        best_path = "/api/best?" + urlencode({"url": self.video_url, "fresh": "1"})
+        with gateway.LOCK:
+            gateway.STATE["lines"] = {self.line_id: {"status": "up", "ms": 1, "prefix": "https://a.invalid/"}}
+            gateway.STATE["checkedAt"] = "earlier"
+        with mock.patch.object(gateway.line_checker, "parse_config_lines",
+                               side_effect=ValueError("未能从 config.js 解析出任何线路")):
+            status, data, _ = self.request("GET", "/api/lines")     # 上一轮线路列表原样保留
+            self.assertEqual(status, 200)
+            self.assertEqual(data["lines"][self.line_id]["status"], "up")
+            self.assertEqual(data["checkedAt"], "earlier")
+            for method, path, body in (("GET", probe_path, None), ("GET", best_path, None),
+                                       ("POST", "/api/report", {"lineId": self.line_id, "ok": True})):
+                with self.subTest(path=path.split("?")[0]), mock.patch.object(gateway, "probe_parse") as probe:
+                    status, data, headers = self.request(method, path, body, CLIENT_HEADERS)
+                    self.assertEqual(status, 503)
+                    self.assertFalse(data["ok"])
+                    self.assertIn("retry-after", headers)
+                    probe.assert_not_called()
+            # 体检线程里的 config 解析失败抛的是普通异常,sweep_loop 的 except Exception 兜得住
+            class StopLoop(BaseException):
+                pass
+            output = io.StringIO()
+            with mock.patch.object(gateway.time, "sleep", side_effect=StopLoop), redirect_stdout(output):
+                with self.assertRaises(StopLoop):
+                    gateway.sweep_loop(SimpleNamespace(timeout=1, no_browser=True, interval=300))
+            self.assertIn("体检线程异常:ConfigUnavailable", output.getvalue())
+            with gateway.LOCK:
+                self.assertEqual(gateway.STATE["lines"][self.line_id]["status"], "up")
+            with self.assertRaises(gateway.ConfigUnavailable) as raised:
+                gateway.sweep(SimpleNamespace(timeout=1, no_browser=True))
+            self.assertIsInstance(raised.exception, Exception)
+        self.assertEqual(gateway.config_lines()[0]["id"], self.line_id)   # 配置恢复即恢复正常
+
+    # -- socket 超时与请求体读取时限 --
+    def test_idle_keepalive_connection_is_closed_by_handler_timeout(self):
+        self.assertEqual(gateway.Handler.timeout, 30)
+        with mock.patch.object(gateway.Handler, "timeout", 0.3), redirect_stdout(io.StringIO()) as output:
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            try:
+                started = time.monotonic()
+                self.assertEqual(sock.recv(1024), b"")      # 服务端到点主动关闭空闲连接
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                sock.close()
+        self.assertIn("关闭连接", output.getvalue())
+
+    def test_truncated_body_is_rejected_not_parsed(self):
+        body = json.dumps({"lineId": self.line_id, "ok": True}).encode("utf-8")
+        status, headers, _ = self.raw_request("POST", "/api/report", CLIENT_HEADERS, body[:20],
+                                              content_length=len(body), half_close=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("connection"), "close")
+        with gateway.LOCK:
+            self.assertEqual(gateway.REPORTS, {})
+
+    def test_oversized_body_drain_does_not_wait_for_a_stalled_sender(self):
+        """声明超限却停发:排空有总时限,413 照常送达而不是被线程卡死。"""
+        with mock.patch.object(gateway, "BODY_DRAIN_SECONDS", 0.3):
+            started = time.monotonic()
+            status, headers, raw = self.raw_request(
+                "POST", "/api/report", CLIENT_HEADERS, b"x" * 100,
+                content_length=gateway.MAX_BODY_BYTES + 10)
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(status, 413)
+        self.assertEqual(headers.get("connection"), "close")
+        self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
+    def test_slow_valid_body_hits_the_read_deadline(self):
+        body = json.dumps({"lineId": self.line_id, "ok": True}).encode("utf-8")
+        with mock.patch.object(gateway, "BODY_READ_SECONDS", 0.3):
+            started = time.monotonic()
+            status, headers, _ = self.raw_request("POST", "/api/report", CLIENT_HEADERS, body[:10],
+                                                  content_length=len(body))
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("connection"), "close")
 
     def test_help_documents_allow_null_risk(self):
         proc = subprocess.run(

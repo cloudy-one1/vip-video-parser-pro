@@ -23,7 +23,8 @@
 说明:
   - 网关体检的是 config.js 里的默认线路;页面里后来添加的自定义线路只存在
     于浏览器 localStorage,前端自己的快速体检仍然覆盖它们。
-  - 安全边界:默认只监听 127.0.0.1;/api/* 校验 Origin 白名单
+  - 安全边界:默认只监听 127.0.0.1;所有请求(不分方法/路径)先校验 Host 必须精确等于
+    127.0.0.1/localhost/[::1]:<实际端口>(防 DNS 重绑定);/api/* 校验 Origin 白名单
     (localhost、本站 Pages),Origin: null 默认拒绝。--allow-null 仅用于可信
     file:// 页面;null 无法验证真实来源,沙箱或跨站页面也可能使用,开启有 CSRF 风险。
 """
@@ -34,6 +35,7 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,15 +57,21 @@ CLIENT_HEADER = "X-VVPRO-Client"
 CLIENT_HEADER_VALUE = "vvpro-web"
 MAX_BODY_BYTES = 65536
 MAX_BODY_DRAIN_BYTES = 1024 * 1024  # 超限时最多读掉这么多字节，避免关闭时把 413 响应一起 reset
+BODY_READ_SECONDS = 10     # 读完一个合法请求体的总时限(秒):慢速对端不能把线程钉死
+BODY_DRAIN_SECONDS = 5     # 排空超限/未授权请求体的总时限(秒),同上
 PROBE_CONCURRENCY = 4       # 同时处理的预检请求数与实际出站探测数上限
 BEST_CACHE_TTL = 90          # /api/best 结果缓存(秒):同一条视频短时间内不重复探测
 REPORT_TTL = 30 * 60         # 前端回报的失败记忆有效期(秒),与前端 failMemo 同口径
+MAX_REPORT_PLATFORMS = 24    # 每条线路最多记录的平台维度键数(超出只计全局,不新开平台)
+REPORT_RATE_LIMIT = 120      # 滚动 REPORT_RATE_WINDOW 秒内最多接受的 /api/report 笔数
+REPORT_RATE_WINDOW = 60
 
 # ---------- 共享状态(被体检线程与 HTTP 线程读写,一律走 LOCK) ----------
 LOCK = threading.Lock()
 STATE = {"lines": {}, "checkedAt": None}     # lines: id -> {status, ms, note, via, code, title}
 BEST_CACHE = {}                              # (视频地址, 排除列表) -> {"ts":..., "result": {...}}
 REPORTS = {}                                 # lineId -> {ok,fail,lastAt,lastFailAt,platforms}
+REPORT_STAMPS = deque()                      # 滚动窗口内已接受的回报时间戳(限流用)
 
 # 预检入口与真实出站探测分别限流:/api/best 内部并发不会放大全局出站并发。
 PROBE_REQUEST_SLOTS = threading.BoundedSemaphore(PROBE_CONCURRENCY)
@@ -82,6 +90,17 @@ def _prune_reports_locked(now):
                if now - (rec.get("lastAt") or 0) > REPORT_TTL]
     for line_id in expired:
         REPORTS.pop(line_id, None)
+
+
+def _admit_report_locked(now):
+    """调用方必须持有 LOCK;/api/report 滚动窗口限流。放行则记一笔并返回 None,
+    超限返回建议的重试等待秒数。只有校验通过、真正被接受的回报才占额度。"""
+    while REPORT_STAMPS and now - REPORT_STAMPS[0] >= REPORT_RATE_WINDOW:
+        REPORT_STAMPS.popleft()
+    if len(REPORT_STAMPS) >= REPORT_RATE_LIMIT:
+        return max(1, int(round(REPORT_RATE_WINDOW - (now - REPORT_STAMPS[0]))))
+    REPORT_STAMPS.append(now)
+    return None
 
 
 def _try_begin_probe_request():
@@ -113,6 +132,20 @@ def _probe_meta(busy=False):
         active = PROBE_ACTIVE
     return {"busy": busy, "limited": busy,
             "concurrency": {"limit": PROBE_CONCURRENCY, "active": active}}
+
+
+# ---------- 配置 ----------
+class ConfigUnavailable(Exception):
+    """config.js 解析不出线路(格式坏了/文件缺失)。是普通异常:体检线程与请求线程都能兜住,
+    不会像 SystemExit 那样让线程无声死掉、把连接直接掐断。"""
+
+
+def config_lines():
+    """当前默认线路列表;解析失败一律转成 ConfigUnavailable(原因带在消息里)。"""
+    try:
+        return line_checker.parse_config_lines(CONFIG_JS)
+    except Exception as exc:
+        raise ConfigUnavailable("%s: %s" % (type(exc).__name__, exc)) from exc
 
 
 # ---------- 探测 ----------
@@ -161,8 +194,9 @@ def probe_parse(line, video_url, timeout):
 
 
 def sweep(args):
-    """一轮后台体检:HTTP 并发探测全部线路;非 up 的再用无头浏览器复核。"""
-    lines = line_checker.parse_config_lines(CONFIG_JS)
+    """一轮后台体检:HTTP 并发探测全部线路;非 up 的再用无头浏览器复核。
+    config.js 坏掉时抛 ConfigUnavailable:STATE 保留上一轮结果,由 sweep_loop 记日志后继续。"""
+    lines = config_lines()
     results = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
         futs = {ex.submit(line_checker.probe, l, args.timeout, False, False): l for l in lines}
@@ -233,9 +267,14 @@ class InvalidBodyLength(Exception):
     pass
 
 
+class IncompleteBody(Exception):
+    """请求体没在时限内收齐(对端太慢或提前关闭):连接已不可信,调用方回 4xx 并关闭。"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = GATEWAY_VERSION
     protocol_version = "HTTP/1.1"
+    timeout = 30                          # 空闲 keep-alive 连接/单个 socket 读写超时(秒):线程不会被永久占住
     allow_extra = frozenset()            # main() 里注入
     allow_null = False                   # main() 里注入
 
@@ -246,15 +285,34 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return "/"
 
+    def _take_log_note(self):
+        """取走一次性日志备注(用后即清,避免随 keep-alive 连接串到下一条请求的日志上)。"""
+        note = getattr(self, "_log_note", "")
+        self._log_note = ""
+        return note
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except ConnectionError:
+            # 对端中途 RST/断开(浏览器关页、刷新):这条连接已废,安静关掉,不打无意义的堆栈
+            self.close_connection = True
+
     def log_request(self, code="-", size="-"):
         self._logged_status = code
-        log("%s %s %s" % (getattr(self, "command", "-"),
-                          self._safe_request_path(), code))
+        note = self._take_log_note()
+        log("%s %s %s%s" % (getattr(self, "command", "-"),
+                            self._safe_request_path(), code, " " + note if note else ""))
 
     def log_message(self, fmt, *args):
         # 不格式化 BaseHTTPRequestHandler 的原始 requestline/错误文本,避免 query 里的视频 URL 落日志。
-        log("%s %s %s" % (getattr(self, "command", "-"),
-                          self._safe_request_path(), getattr(self, "_logged_status", "-")))
+        if fmt.startswith("Request timed out"):   # socket 超时(多为空闲 keep-alive):旧 command/path 已无意义
+            log("- - - %s" % (self._take_log_note() or "请求超时,关闭连接"))
+            return
+        note = self._take_log_note()
+        log("%s %s %s%s" % (getattr(self, "command", "-"),
+                            self._safe_request_path(), getattr(self, "_logged_status", "-"),
+                            " " + note if note else ""))
 
     def _cors(self):
         origin = self.headers.get("Origin")
@@ -262,13 +320,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin or "*")
             self.send_header("Vary", "Origin")
 
-    def _send_json(self, obj, status=200, headers=None):
+    def _send_json(self, obj, status=200, headers=None, cors=True):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
-        self._cors()
+        if cors:
+            self._cors()
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -279,28 +338,100 @@ class Handler(BaseHTTPRequestHandler):
         payload.update(_probe_meta(busy=status == 429))
         self._send_json(payload, status, headers)
 
-    def _reject_origin(self, probe=False):
+    def _reject_bad_host(self):
+        """DNS 重绑定防护:每个方法、每条路径都先校验 Host。重绑定页面把恶意域名解析到
+        127.0.0.1 后,它发出的请求没有 Origin 也算"同源",只有 Host 会暴露真实域名——
+        因此 Host 必须精确等于 127.0.0.1/localhost/[::1]:<实际监听端口>
+        (大小写不敏感,不接受尾点),缺失即拒。拒绝时不带 Access-Control-Allow-Origin。"""
+        host = " ".join((self.headers.get("Host") or "").split()).lower()
+        port = self.server.server_address[1]
+        if host in ("127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port):
+            return False
+        self._log_note = "Host 拒绝(%s)" % (host[:80] or "缺失")
+        self._drain_declared_body()
+        self._send_json({"ok": False, "error": "Host 不匹配本机网关地址"}, 403,
+                        {"Connection": "close"}, cors=False)
+        return True
+
+    def _deny(self, payload, probe=False, before_body=False):
+        """403 拒答。before_body=True 表示还没读请求体(先鉴权再读体):先把已声明的
+        请求体做有界排空再关连接——残余字节既不会被当成下一个请求,响应也不会被 reset 吞掉。"""
+        if before_body:
+            self._drain_declared_body()
+        send = self._send_probe_json if probe else self._send_json
+        send(payload, 403, {"Connection": "close"} if before_body else None)
+
+    def _reject_origin(self, probe=False, before_body=False):
         origin = self.headers.get("Origin")
         if not origin_allowed(origin, self.allow_extra, self.allow_null):
-            send = self._send_probe_json if probe else self._send_json
-            send({"ok": False, "error": "Origin 不在白名单"}, 403)
+            self._deny({"ok": False, "error": "Origin 不在白名单"}, probe, before_body)
             return True
         return False
 
-    def _require_client(self, probe=False):
+    def _require_client(self, probe=False, before_body=False):
         if self.headers.get(CLIENT_HEADER) != CLIENT_HEADER_VALUE:
-            send = self._send_probe_json if probe else self._send_json
-            send({"ok": False, "error": "缺少或无效的 %s 请求头" % CLIENT_HEADER}, 403)
+            self._deny({"ok": False, "error": "缺少或无效的 %s 请求头" % CLIENT_HEADER},
+                       probe, before_body)
             return True
         return False
+
+    def _config_lines(self, probe=False):
+        """当前线路列表;config.js 解析失败时回 503 JSON 并返回 None(不掐断连接)。"""
+        try:
+            return config_lines()
+        except ConfigUnavailable as exc:
+            self._log_note = "config.js 解析失败(%s)" % exc
+            send = self._send_probe_json if probe else self._send_json
+            send({"ok": False, "error": "线路配置暂不可用,请稍后重试"}, 503, {"Retry-After": "30"})
+            return None
 
     def do_OPTIONS(self):
+        if self._reject_bad_host():
+            return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, " + CLIENT_HEADER)
         self.send_header("Access-Control-Max-Age", "86400")
         self._cors()
         self.end_headers()
+
+    def _read_bounded(self, n, seconds):
+        """最多读 n 字节请求体,总时限 seconds 秒。用 read1 逐段读、每段前检查总时限:
+        对端每隔几十秒才滴一字节也拖不住线程(单次 socket 读超时随之收紧,读完恢复)。"""
+        deadline = time.monotonic() + seconds
+        try:
+            self.connection.settimeout(min(self.timeout, seconds))
+        except OSError:
+            pass
+        buf = bytearray()
+        try:
+            while len(buf) < n:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    chunk = self.rfile.read1(min(n - len(buf), 16384))
+                except OSError:      # 含 socket.timeout:对端停发/断开
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+        return bytes(buf)
+
+    def _drain_declared_body(self):
+        """不消费请求体却要拒答并关闭连接时调用:把 Content-Length 声明的请求体做有界排空
+        (最多 MAX_BODY_DRAIN_BYTES 字节、BODY_DRAIN_SECONDS 秒),再关连接。"""
+        self.close_connection = True
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < n <= MAX_BODY_DRAIN_BYTES:
+            self._read_bounded(n, BODY_DRAIN_SECONDS)
 
     def _read_body(self):
         try:
@@ -315,15 +446,13 @@ class Handler(BaseHTTPRequestHandler):
             # 小幅度超限时先读掉请求体，避免客户端仍在写入导致 TCP reset 把 413 响应一起吞掉；
             # 特别大的请求直接关闭，限制内存与阻塞时间。
             if n <= MAX_BODY_DRAIN_BYTES:
-                remaining = n
-                while remaining:
-                    chunk = self.rfile.read(min(remaining, 16384))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
+                self._read_bounded(n, BODY_DRAIN_SECONDS)
             self.close_connection = True
             raise RequestBodyTooLarge()
-        raw = self.rfile.read(n) if n else b""
+        raw = self._read_bounded(n, BODY_READ_SECONDS) if n else b""
+        if len(raw) != n:
+            self.close_connection = True
+            raise IncompleteBody()
         try:
             return json.loads(raw.decode("utf-8")) if raw else {}
         except Exception:
@@ -331,6 +460,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 路由 --
     def do_GET(self):
+        if self._reject_bad_host():
+            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
@@ -354,8 +485,10 @@ class Handler(BaseHTTPRequestHandler):
             if not video_url.startswith(("http://", "https://")):
                 self._send_probe_json({"ok": False, "error": "缺少合法的 url 参数"}, 400)
                 return
-            line_def = next((l for l in line_checker.parse_config_lines(CONFIG_JS)
-                             if l["id"] == line_id), None)
+            lines = self._config_lines(probe=True)
+            if lines is None:
+                return
+            line_def = next((l for l in lines if l["id"] == line_id), None)
             if not line_def:
                 self._send_probe_json({"ok": False, "error": "未知线路 id"}, 400)
                 return
@@ -404,8 +537,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 result = self._best(video_url, exclude)
+            except ConfigUnavailable:
+                result = None      # config.js 坏了:回 503 JSON,不掐断连接
+                self._log_note = "config.js 解析失败"
             finally:
                 _end_probe_request()
+            if result is None:
+                self._send_probe_json({"ok": False, "error": "线路配置暂不可用,请稍后重试"},
+                                      503, {"Retry-After": "30"})
+                return
             with LOCK:
                 if key not in BEST_CACHE and len(BEST_CACHE) >= 32:
                     del BEST_CACHE[min(BEST_CACHE, key=lambda k: BEST_CACHE[k]["ts"])]
@@ -415,9 +555,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
+        if self._reject_bad_host():
+            return
         u = urlparse(self.path)
+        # 先鉴权再读请求体:未授权请求的请求体不解析,只做有界排空后关闭连接(见 _deny)
+        if self._reject_origin(before_body=True) or self._require_client(before_body=True):
+            return
+        if u.path != "/api/report":
+            self._drain_declared_body()
+            self._send_json({"ok": False, "error": "not found"}, 404, {"Connection": "close"})
+            return
         try:
-            body = self._read_body()   # 先读完请求体再判断,避免拒答后残余字节被当成下一个请求
+            body = self._read_body()
         except RequestBodyTooLarge:
             self._send_json({"ok": False, "error": "请求体过大(上限 %d 字节)" % MAX_BODY_BYTES},
                             413, {"Connection": "close"})
@@ -426,12 +575,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "无效的 Content-Length"},
                             400, {"Connection": "close"})
             return
-        if u.path != "/api/report":
-            self._send_json({"ok": False, "error": "not found"}, 404)
-            return
-        if self._reject_origin():
-            return
-        if self._require_client():
+        except IncompleteBody:
+            self._send_json({"ok": False, "error": "请求体未在时限内收齐"},
+                            400, {"Connection": "close"})
             return
         if body is None:
             self._send_json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
@@ -444,7 +590,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "缺少 lineId"}, 400)
             return
         line_id = raw_line_id.strip()
-        valid_ids = {l["id"] for l in line_checker.parse_config_lines(CONFIG_JS)}
+        lines = self._config_lines()
+        if lines is None:
+            return
+        valid_ids = {l["id"] for l in lines}
         if line_id not in valid_ids:
             self._send_json({"ok": False, "error": "未知线路 id"}, 400)
             return
@@ -456,27 +605,35 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         with LOCK:
             _prune_reports_locked(now)
-            rec = REPORTS.setdefault(line_id, {"ok": 0, "fail": 0, "lastAt": now,
-                                               "lastFailAt": 0, "platforms": {}})
-            rec["lastAt"] = now
-            if ok:
-                rec["ok"] += 1
-            else:
-                rec["fail"] += 1
-                rec["lastFailAt"] = now
-            if platform:   # 平台维度聚合(与前端 lineStats 同口径:全局+平台各一笔)
-                plats = rec.setdefault("platforms", {})
-                p = plats.setdefault(platform, {"ok": 0, "fail": 0})
-                p["ok" if ok else "fail"] += 1
+            # 滚动窗口限流:只有走到这里(校验全过、真正会被接受)的回报才占额度
+            retry_after = _admit_report_locked(now)
+            if retry_after is None:
+                rec = REPORTS.setdefault(line_id, {"ok": 0, "fail": 0, "lastAt": now,
+                                                   "lastFailAt": 0, "platforms": {}})
+                rec["lastAt"] = now
+                if ok:
+                    rec["ok"] += 1
+                else:
+                    rec["fail"] += 1
+                    rec["lastFailAt"] = now
+                if platform:   # 平台维度聚合(与前端 lineStats 同口径:全局+平台各一笔)
+                    plats = rec.setdefault("platforms", {})
+                    # 平台键数封顶:超出部分仍计入全局 ok/fail,只是不再新开平台维度(防脚本刷键)
+                    if platform in plats or len(plats) < MAX_REPORT_PLATFORMS:
+                        p = plats.setdefault(platform, {"ok": 0, "fail": 0})
+                        p["ok" if ok else "fail"] += 1
             # 顺手清理过旧的预检缓存
             for k in [k for k, v in BEST_CACHE.items() if now - v["ts"] > 3600]:
                 BEST_CACHE.pop(k, None)
+        if retry_after is not None:
+            self._send_json({"ok": False, "error": "回报过于频繁,请稍后再试"}, 429,
+                            {"Retry-After": str(retry_after)})
+            return
         self._send_json({"ok": True})
 
     # -- 按需预检 --
     def _best(self, video_url, exclude):
-        lines = [l for l in line_checker.parse_config_lines(CONFIG_JS)
-                 if l["id"] not in exclude]
+        lines = [l for l in config_lines() if l["id"] not in exclude]
         results = []
 
         def run(line):

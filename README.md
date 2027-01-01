@@ -173,17 +173,17 @@ python -m http.server 8080 --bind 127.0.0.1 --directory "VIP视频解析Pro"
 <details>
 <summary><strong>开发、测试与部署</strong></summary>
 
-在仓库根目录运行基础测试，使用 Node.js 18+ 和 Python 3.10+。
+在仓库根目录运行基础测试，使用 Node.js 18+ 和 Python 3.10+。Python 单测覆盖体检归类、本机网关与扩展净化规则。
 
 ```bash
 node --test tests/core.test.js
 python -m unittest discover -s tests -v
 ```
 
-浏览器回归另需安装带 libvpx 的 FFmpeg，并确保能在命令行执行 `ffmpeg`。测试使用合成短片和模拟接口，覆盖错误页、搜索、进度、字幕、选集、备份恢复和断网启动。
+浏览器回归另需安装带 libvpx 的 FFmpeg，并确保能在命令行执行 `ffmpeg`。测试使用合成短片和模拟接口，覆盖错误页、搜索、进度、字幕、选集、备份恢复和断网启动。请按顺序逐个运行，不要并发：同时跑会出现计时类误报。依赖版本与 CI 一致。
 
 ```bash
-python -m pip install playwright
+python -m pip install playwright==1.66.1 pillow==13.0.0 requests==2.32.5
 python -m playwright install chromium
 python tests/browser_smoke.py
 python tests/routes_smoke.py
@@ -195,11 +195,18 @@ python tests/playback_smoke.py
 python tests/stability_smoke.py
 ```
 
-- 在 `VIP视频解析Pro` 目录下执行 `python tools/line_checker.py --no-browser` 可使用 requests 做 HTTP 体检。快照与徽标由 [线路体检工作流](.github/workflows/line-check.yml) 定期更新，[看门狗](.github/workflows/watchdog.yml) 检查快照是否过期。
-- 本机网关可选。在 `VIP视频解析Pro` 目录安装 `python -m pip install requests`，运行 `python tools/gateway.py --no-browser`。用 localhost 或 127.0.0.1 打开站点，在设置中启用网关。默认拒绝来源为 null 的请求，包括本地文件页。
+扩展另有一项真实加载验证（需 Node 22+ 与本机 Chrome / Edge / Chromium）：加载 MV3 扩展，确认行为层运行在页面主世界、DNR 正负例正确。
+
+```bash
+node tests/extension_smoke.js
+```
+
+- 在 `VIP视频解析Pro` 目录下执行 `python tools/line_checker.py --no-browser` 可使用 requests 做 HTTP 体检。快照与徽标由 [线路体检工作流](.github/workflows/line-check.yml) 定期更新，[看门狗](.github/workflows/watchdog.yml) 检查快照是否过期。体检跟随重定向最多 5 跳，目标解析到私网、环回或保留地址时不跟随；在 Clash 等 fake-IP 代理网络下，按域名解析结果判断内网不可用，只拦截字面内网地址。工作流里没有任何线路可达时视为 runner 网络故障，快照不提交，转而开告警 issue。
+- 本机网关可选。在 `VIP视频解析Pro` 目录安装 `python -m pip install requests`，运行 `python tools/gateway.py --no-browser`。用 localhost 或 127.0.0.1 打开站点，在设置中启用网关。默认拒绝来源为 null 的请求，包括本地文件页；所有请求的 `Host` 必须精确等于 `127.0.0.1`、`localhost` 或 `[::1]` 加实际端口（防 DNS 重绑定）。`/api/report` 每条线路最多记 24 个平台维度，滚动 60 秒内最多接受 120 笔，超出回 429。
 - 同时启用网关和自动换线后，首页首次尝试默认线路时，预检会把播放页地址交给本机网关，网关核对线路 ID 与地址后仅探测该线路。网关忙碌、无结果或配置不符时交由页面计时。网关预检失败和页面加载超时分别记录。网关仪表盘上的「测试全部线路」会将地址发送给每个默认站点，勿填私人链接。
 - 修改过滤规则后在仓库根目录分别运行 `python tools/gen_dnr.py` 和 `python tools/gen_engine.py`。
-- 推送到 `main` 或每日线路体检成功后由 [Deploy Pages](.github/workflows/pages-deploy.yml) 发布站点目录。修改离线资源列表时同步更新 `sw.js` 的缓存版本。
+- 重新打包小白版：`python tools/package_noob.py`，文件清单取自 `sw.js` 的离线缓存列表。
+- 推送到 `main` 或每日线路体检成功后由 [Deploy Pages](.github/workflows/pages-deploy.yml) 发布站点目录，部署前先跑单测与生成物校验，失败不部署。push 到 `main` 与每个 PR 另由 [CI](.github/workflows/ci.yml) 跑同一组检查和 8 个浏览器回归。Actions 全部锁定到提交哈希，依赖锁定版本。修改离线资源列表或任何预缓存文件时同步更新 `sw.js` 的缓存版本。
 
 </details>
 
@@ -210,7 +217,7 @@ python tests/stability_smoke.py
 样片连续三个 UTC 日未通过时，备用菜单会把它标为「连续未通过」作提醒，但不禁用：样片在海外服务器上测试，未通过不代表用户本地不可用。缺测日不计失败，下次通过后恢复标记。播放器状态依赖最近的快照。手动复测可在仓库根目录执行下列命令，测试会访问相应的第三方网站。
 
 ```sh
-python -m pip install pillow
+python -m pip install pillow==13.0.0
 python tests/hls_provider_probe.py yutujx.com
 python tests/hls_provider_probe.py www.xinlangjiexi.com
 python tests/hls_provider_probe.py jisuzyjx.com

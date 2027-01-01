@@ -26,15 +26,17 @@
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -55,11 +57,22 @@ CF_MARKERS = [
     "verify you are human",
 ]
 # 疑似停放/过期/劫持页的特征
+# 注:“已到期”不在此列——它单独出现在正常解析页(如“您的VIP会员已到期”)会误判,
+# 改由 EXPIRY_PATTERN / _expired_page 做语境判断(见 classify)。
 PARKING_KEYWORDS = [
-    "域名出售", "域名过期", "域名续费", "已到期",
+    "域名出售", "域名过期", "域名续费",
     "domain for sale", "domain is for sale", "domain may be for sale", "buy this domain",
     "parked", "expired domain", "account suspended",
 ]
+# “已到期”只有紧邻域名/注册局语境才算过期页证据;或者整页可见文字极短(典型停放页)。
+# 语境词只用无歧义的域名/注册局词汇,不含“续费”(会员到期也会提示续费)。
+EXPIRY_PATTERN = re.compile(
+    r"(?:域名|注册局|registry|expire|domain).{0,20}已到期"
+    r"|已到期.{0,20}(?:域名|注册局|registry|expire|domain)",
+    re.I | re.S,
+)
+EXPIRY_SHORT_TEXT = 60   # 与 classify 里“空壳跳转页”的短页面阈值一致
+
 # 站长主动关停的告别页特征(2026-11-15 实测:爱豆/HLS 同款告别页,页面 200 但服务已停)
 FAREWELL_MARKERS = [
     "后会无期", "此去一别", "江湖路远", "不再相逢", "望君珍重",
@@ -77,7 +90,9 @@ def parse_config_lines(config_path: Path):
         for m in pattern.finditer(text)
     ]
     if not lines:
-        raise SystemExit(f"未能从 {config_path} 解析出任何线路,请检查格式")
+        # 抛普通异常而非 SystemExit:库调用方(gateway 的体检线程/请求线程)能兜住并降级,
+        # CLI 的 main() 再把它转成非零退出码。
+        raise ValueError(f"未能从 {config_path} 解析出任何线路,请检查格式")
     return lines
 
 
@@ -128,16 +143,122 @@ def _visible_text(html: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+# requests 兜底路径手动跟随重定向的跳数上限(requests 默认放行 30 跳)
+MAX_REDIRECT_HOPS = 5
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+# 重定向不许跟入的地址段(私网/环回/链路本地/共享地址/保留/组播/文档示例等)。
+# 显式列表而不是 ipaddress 的 is_private 等属性:那些属性随 Python 版本变动,护栏要可预期。
+BLOCKED_NETWORKS_V4 = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+))
+BLOCKED_NETWORKS_V6 = tuple(ipaddress.ip_network(n) for n in (
+    "::/8",              # 未指定 ::、环回 ::1、IPv4 映射 ::ffff:0:0/96 等
+    "100::/64",          # 丢弃前缀
+    "2001:2::/48",       # 基准测试
+    "2001:db8::/32",     # 文档示例
+    "3fff::/20",         # 文档示例
+    "fc00::/7",          # 唯一本地地址
+    "fe80::/10",         # 链路本地
+    "ff00::/8",          # 组播
+))
+# fake-ip 模式的透明代理(Clash 等)把所有域名都解析到这两个基准测试段。这种网络里域名
+# 的解析结果不反映真实地址,不能据此拒绝跳转;只把 fake-ip 段之外的私网/保留地址当真。
+FAKE_IP_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("198.18.0.0/15", "2001:2::/48"))
+
+
+def _is_blocked_ip(ip) -> bool:
+    """字面地址是否落在不许跟随的地址段;IPv4 映射的 IPv6 先还原成 IPv4 再判。"""
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    nets = BLOCKED_NETWORKS_V4 if ip.version == 4 else BLOCKED_NETWORKS_V6
+    return any(ip in net for net in nets)
+
+
+def _is_fake_ip(ip) -> bool:
+    return any(ip in net for net in FAKE_IP_NETWORKS)
+
+
+def _resolved_ips(host: str):
+    """主机全部解析结果(字面 IP 原样返回);解析失败或含无法识别的地址时返回 None。"""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return None
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(info[4][0].split("%", 1)[0]))
+        except ValueError:
+            return None
+    return addrs or None
+
+
+def _behind_fake_ip(home: str) -> bool:
+    """受信任的首页域名的全部解析结果都落在 fake-ip 段 => 本机处于 fake-ip 代理网络。"""
+    addrs = _resolved_ips(urlparse(home).hostname or "")
+    if not addrs:
+        return False
+    return all(any(a in net for net in FAKE_IP_NETWORKS) for a in addrs)
+
+
+def _redirect_target_allowed(url: str, fake_ip: bool = False) -> bool:
+    """重定向目标能否跟随:必须是 http/https,且主机不是私网/环回/链路本地/保留地址
+    (字面 IP 直接判;域名按 socket.getaddrinfo 的全部解析结果判,任一命中即拒),
+    解析失败同样不跟随——防止被探测站点借 302 把体检机引向内网/元数据地址。
+    fake_ip=True 表示本机 DNS 是 fake-ip 代理:此时落在 FAKE_IP_NETWORKS 的解析结果不算数。"""
+    try:
+        u = urlparse(url)
+        host = u.hostname
+    except ValueError:
+        return False
+    if u.scheme not in ("http", "https") or not host:
+        return False
+    addrs = _resolved_ips(host)
+    if addrs is None:
+        return False
+    for ip in addrs:
+        if _is_blocked_ip(ip) and not (fake_ip and _is_fake_ip(ip)):
+            return False
+    return True
+
+
 def _requests_home(home: str, timeout: int):
-    """scrapling 缺席时的纯 requests 兜底(CI 轻量依赖路径,省掉浏览器全家桶)。"""
+    """scrapling 缺席时的纯 requests 兜底(CI 轻量依赖路径,省掉浏览器全家桶)。
+
+    不用 allow_redirects=True(会跟到 30 跳、且不限目标):改为手动逐跳跟随,最多
+    MAX_REDIRECT_HOPS 跳;每跳先过 _redirect_target_allowed,不合格就停在这一跳,
+    把该 3xx 当最终响应交给 classify(与 classify 对 3xx 的既有口径一致)。
+    """
     import requests
 
-    resp = requests.get(
-        home, timeout=timeout, allow_redirects=True,
-        headers={"User-Agent": FALLBACK_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5"},
-    )
+    headers = {"User-Agent": FALLBACK_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5"}
+    fake_ip = _behind_fake_ip(home)
+    url = home
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        resp = requests.get(url, timeout=timeout, allow_redirects=False, headers=headers)
+        if resp.status_code not in REDIRECT_STATUSES:
+            break
+        location = resp.headers.get("Location")
+        if not location:
+            break
+        target = urljoin(url, location)
+        if not _redirect_target_allowed(target, fake_ip):
+            break
+        url = target
     html = resp.text or ""
     return int(resp.status_code), _extract_title(html), _visible_text(html), str(resp.url)
+
+
+def _expired_page(low: str, text: str) -> bool:
+    """“已到期”是否构成过期页证据:须紧邻域名/注册局语境(该域名已到期/已到期请续费…),
+    或者整页可见文字极短(典型停放页只有一句话)。正常的 VIP 解析页里出现
+    “您的VIP会员已到期”之类会员提示不算。"""
+    if "已到期" not in low:
+        return False
+    return bool(EXPIRY_PATTERN.search(low)) or len((text or "").strip()) <= EXPIRY_SHORT_TEXT
 
 
 def classify(code, title, text, final_url, home):
@@ -154,7 +275,9 @@ def classify(code, title, text, final_url, home):
         # REA 浏览器实测:nginx 裸 403 页在真实浏览器里也如此渲染,属服务器明确拒绝
         return "down", "服务器明确拒绝访问(nginx 403)"
     if 200 <= code < 400:
-        if any(k in low for k in PARKING_KEYWORDS):
+        # 3xx 也会走到这里:未被跟随的重定向(目标不合规/超跳数)按页面内容归类,
+        # 与 requests 兜底过去对 3xx 的处理口径一致。
+        if any(k in low for k in PARKING_KEYWORDS) or _expired_page(low, text):
             return "down", "疑似停放/过期页面"
         # 页面可达 ≠ 服务可用:告别页/空壳跳转页都渲染正常,但不再解析
         if any(k in low for k in FAREWELL_MARKERS):
@@ -423,7 +546,11 @@ def main():
     if args.lines:
         lines = json.loads(Path(args.lines).read_text(encoding="utf-8"))
     else:
-        lines = parse_config_lines(CONFIG_JS)
+        try:
+            lines = parse_config_lines(CONFIG_JS)
+        except ValueError as exc:
+            # parse_config_lines 现在抛普通异常(库调用方可兜住);CLI 仍以非零码退出并打印原因
+            sys.exit(f"{exc}")
 
     print(f"开始体检 {len(lines)} 条线路(超时 {args.timeout}s)…\n")
     results = {}
